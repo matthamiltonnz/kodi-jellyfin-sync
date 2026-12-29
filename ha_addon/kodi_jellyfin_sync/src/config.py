@@ -54,6 +54,7 @@ class Config:
     libraries: tuple[LibraryMapping, ...] = ()
     filename_fallback: bool = True
     duplicate_copies: bool = True
+    sync_music: bool = False
     kodi_maintenance: str = "none"
     log_level: str = "INFO"
 
@@ -83,6 +84,7 @@ _ENV_FIELDS: dict[str, str] = {
     "ENFORCE_LIBRARY_MAPPING": "enforce_library_mapping",
     "FILENAME_FALLBACK": "filename_fallback",
     "DUPLICATE_COPIES": "duplicate_copies",
+    "SYNC_MUSIC": "sync_music",
     "KODI_MAINTENANCE": "kodi_maintenance",
     "KODI_LIBRARY_MAINTENANCE": "kodi_maintenance",
     "LOG_LEVEL": "log_level",
@@ -120,7 +122,7 @@ _REQUIRED_FIELDS = {
     "jellyfin_user": "JELLYFIN_USER",
 }
 _BOOL_FIELDS = frozenset(
-    {"dry_run", "enforce_library_mapping", "filename_fallback", "duplicate_copies"}
+    {"dry_run", "enforce_library_mapping", "filename_fallback", "duplicate_copies", "sync_music"}
 )
 _INT_FIELDS = frozenset({"poll_interval_sec"})
 _FLOAT_FIELDS = frozenset({"http_timeout_sec", "resume_threshold_sec"})
@@ -285,6 +287,7 @@ def _build_config(values: Mapping[str, Any]) -> Config:
         libraries=tuple(values.get("libraries") or ()),
         filename_fallback=bool(values.get("filename_fallback", True)),
         duplicate_copies=bool(values.get("duplicate_copies", True)),
+        sync_music=bool(values.get("sync_music", False)),
         kodi_maintenance=maintenance,
         log_level=log_level,
     )

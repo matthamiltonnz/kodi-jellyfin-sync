@@ -9,6 +9,7 @@ JELLYFIN = "jellyfin"
 
 MEDIA_MOVIE = "movie"
 MEDIA_EPISODE = "episode"
+MEDIA_SONG = "song"
 
 
 @dataclass(frozen=True)

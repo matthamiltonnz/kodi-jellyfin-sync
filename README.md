@@ -16,6 +16,9 @@ are synchronised, in both directions.
 * **Idempotent & safe:** a 3-way diff against a tiny SQLite baseline
   (`sync_state.db`) means an intentional "mark unwatched" in either library is
   obeyed instead of being undone, and anything currently playing is never touched.
+* **Music too (optional):** with `sync_music: true` the played state of every
+  song is kept in step as well, paired on album artist / album / title with a
+  file-name fallback — see [Music libraries](#12-music-libraries).
 
 ```text
 kodi-jellyfin-sync/
@@ -105,6 +108,7 @@ file simply re-baselines from the next cycle.
 | `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping |
 | `filename_fallback` | `FILENAME_FALLBACK` | `true` | Pair leftovers with no provider IDs by relative path / file name inside a mapped folder |
 | `duplicate_copies` | `DUPLICATE_COPIES` | `true` | Extra Kodi copies of an already matched title share the Jellyfin item |
+| `sync_music` | `SYNC_MUSIC` | `false` | Also sync played/unplayed state for songs (see [Music libraries](#12-music-libraries)) |
 | `kodi_maintenance` | `KODI_MAINTENANCE` | `none` | One-off Kodi library maintenance: `clean`, `scan`, `clean_and_scan` or `mirror` (Jellyfin drives the Kodi library); runs once per option change |
 | `log_level` | `LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `libraries` | — (YAML only) | empty | Jellyfin-library ↔ Kodi-source mapping, see §5 |
@@ -423,4 +427,37 @@ Notes from a real Supervisor 2026.12 deployment:
 
 
 
+
+
+## 12. Music libraries
+
+Set `sync_music: true` (environment: `SYNC_MUSIC`) to sync songs as well. Music
+has no resume position, so the only thing kept in step is the played flag (and
+the play timestamp where the API accepts one):
+
+* Kodi side: `AudioLibrary.GetSongs` and `AudioLibrary.SetSongDetails`
+  (`playcount` 0 or 1, `lastplayed`).
+* Jellyfin side: `Items?IncludeItemTypes=Audio` plus the same
+  `/UserPlayedItems/{id}` and `/UserItems/{id}/UserData` endpoints the video
+  sync already uses.
+
+Songs are paired on normalised metadata — album artist, album and title, with
+case, accents, punctuation and `(feat. …)` / `[Remastered]` style suffixes
+ignored — and whatever is left over is paired on the file name. The two music
+libraries therefore do not need the same folder layout or the same share names.
+When one metadata key is shared by several files (a FLAC and an MP3 rip of the
+same track), both sides are sorted the same way and zipped, which keeps the
+pairing — and the baseline key — stable from cycle to cycle.
+
+The first cycle for a pair merges the two libraries: a track played on either
+side is marked played on both, so a first sync never unplays a library that has
+history on the other side only. After that the three-way baseline takes over,
+so playing *or* unplaying a song in Kodi is applied to Jellyfin, and vice versa.
+A track that is currently playing on either side is skipped for that cycle and
+retried on the next one; with `dry_run: true` every push is only logged.
+
+The music baseline is stored in `music_state.db`, next to the video
+`state_db_path` file, so an unbalanced music library can never disturb the video
+sync. `libraries` mappings, `kodi_maintenance` and the mirror action are
+video-only: music is never cleaned, scanned or removed from either side.
 

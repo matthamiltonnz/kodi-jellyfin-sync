@@ -35,6 +35,7 @@ from .matcher import (
     relative_to,
 )
 from .models import JELLYFIN, KODI, MEDIA_MOVIE, Decision, MatchPair, MediaItem
+from .music import MusicSyncer
 from .state_store import StateStore, decide
 from .timeutil import format_jellyfin_datetime, format_kodi_datetime, seconds_to_ticks
 
@@ -67,6 +68,10 @@ class CycleStats:
     failures: int = 0
     unmatched_kodi: int = 0
     unmatched_jellyfin: int = 0
+    music_matched: int = 0
+    music_pushed_to_kodi: int = 0
+    music_pushed_to_jellyfin: int = 0
+    music_failures: int = 0
 
 
 class SyncService:
@@ -95,8 +100,13 @@ class SyncService:
         self.store = store if store is not None else StateStore(config.state_db_path)
         self._jellyfin_user_id: str | None = None
         self._library_mapping_logged = False
+        self.music: MusicSyncer | None = (
+            MusicSyncer(config, self.kodi, self.jellyfin) if config.sync_music else None
+        )
 
     def close(self) -> None:
+        if self.music is not None:
+            self.music.close()
         self.store.close()
 
     def _user_id(self) -> str:
@@ -105,6 +115,35 @@ class SyncService:
                 self.config.jellyfin_user
             )
         return self._jellyfin_user_id
+
+    def _sync_music(
+        self,
+        stats: CycleStats,
+        user_id: str,
+        active_kodi_raw: Sequence[dict],
+        active_jellyfin_ids: set[str],
+    ) -> None:
+        """Mirror song play state; a music failure never aborts the video cycle."""
+        if self.music is None:
+            return
+        active_song_ids = {
+            str(item.get("id"))
+            for item in active_kodi_raw
+            if str(item.get("type") or "") == "song" and item.get("id") is not None
+        }
+        try:
+            music_stats = self.music.sync(
+                user_id,
+                active_kodi_song_ids=active_song_ids,
+                active_jellyfin_ids=active_jellyfin_ids,
+            )
+        except (KodiUnavailable, KodiError, JellyfinUnavailable, JellyfinError) as exc:
+            LOGGER.warning("music sync skipped: %s", exc)
+            return
+        stats.music_matched = music_stats.matched
+        stats.music_pushed_to_kodi = music_stats.pushed_to_kodi
+        stats.music_pushed_to_jellyfin = music_stats.pushed_to_jellyfin
+        stats.music_failures = music_stats.failures
 
     # ------------------------------------------------------------------ cycle
     def _maybe_run_kodi_maintenance(self) -> None:
@@ -308,6 +347,8 @@ class SyncService:
             )
 
         self._maybe_mirror_kodi_library(jellyfin_items, pairs)
+
+        self._sync_music(stats, user_id, active_kodi_raw, active_jellyfin_ids)
 
         LOGGER.info(
             "cycle complete: matched=%d (by_filename=%d dupes=%d) pushed_to_kodi=%d "

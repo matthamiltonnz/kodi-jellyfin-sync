@@ -168,6 +168,10 @@ class JellyfinClient:
     def get_series(self, user_id: str) -> list[dict]:
         return self._get_items(user_id, "Series")
 
+    def get_audio(self, user_id: str) -> list[dict]:
+        """Every song in the user's music libraries (Jellyfin ``Audio`` items)."""
+        return self._get_items(user_id, "Audio")
+
     def get_active_item_ids(self) -> set[str]:
         """Item IDs Jellyfin reports as currently playing (best effort).
 

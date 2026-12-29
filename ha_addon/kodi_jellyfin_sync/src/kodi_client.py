@@ -47,6 +47,19 @@ ACTIVE_ITEM_PROPERTIES = [
 ]
 
 
+SONG_PROPERTIES = [
+    "title",
+    "artist",
+    "albumartist",
+    "album",
+    "track",
+    "duration",
+    "playcount",
+    "lastplayed",
+    "file",
+]
+
+
 class KodiUnavailable(RuntimeError):
     """Kodi could not be reached (Vero V asleep, powered off, wrong URL...)."""
 
@@ -126,6 +139,10 @@ class KodiClient:
         result = self._rpc("VideoLibrary.GetEpisodes", {"properties": EPISODE_PROPERTIES})
         return list(result.get("episodes") or [])
 
+    def get_songs(self) -> list[dict]:
+        result = self._rpc("AudioLibrary.GetSongs", {"properties": SONG_PROPERTIES})
+        return list(result.get("songs") or [])
+
     def get_active_playback(self) -> list[dict]:
         """Return the raw Kodi items currently being played (empty when idle)."""
         try:
@@ -182,6 +199,18 @@ class KodiClient:
         if resume is not None:
             params["resume"] = resume
         self._rpc("VideoLibrary.SetEpisodeDetails", params)
+
+    def set_song_details(
+        self,
+        songid: int,
+        *,
+        playcount: int,
+        lastplayed: str | None = None,
+    ) -> None:
+        params: dict = {"songid": int(songid), "playcount": int(playcount)}
+        if lastplayed is not None:
+            params["lastplayed"] = lastplayed
+        self._rpc("AudioLibrary.SetSongDetails", params)
 
     def clean_video_library(self, *, timeout: float = 600.0) -> str:
         """Ask Kodi to clean the video library (drop entries whose files are gone).
