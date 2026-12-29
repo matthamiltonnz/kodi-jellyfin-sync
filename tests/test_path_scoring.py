@@ -29,6 +29,15 @@ class PathHelperTests(unittest.TestCase):
             "nfs://host/multimedia/downloaded movies",
         )
 
+    def test_stack_paths_use_the_first_part(self) -> None:
+        self.assertEqual(
+            normalise_path(
+                "stack://nfs://host/Movies/Film (2020)/Disc1.mkv , "
+                "nfs://host/Movies/Film (2020)/Disc2.mkv"
+            ),
+            "nfs://host/movies/film (2020)/disc1.mkv",
+        )
+
     def test_relative_to_prefix(self) -> None:
         self.assertEqual(
             relative_to("nfs://host/Movies/Film (2020)/Film.mkv", "nfs://host/Movies/"),

@@ -122,13 +122,16 @@ class BuildPairsTests(unittest.TestCase):
         self.assertEqual(stats.unmatched_kodi, 1)
         self.assertEqual(stats.unmatched_jellyfin, 0)
 
-    def test_two_kodi_items_never_share_one_jellyfin_item(self) -> None:
+    def test_second_kodi_copy_is_a_duplicate_of_the_paired_item(self) -> None:
         kodi_a = make_item(KODI, item_id="42", keys=("tmdb:movie:603",))
         kodi_b = make_item(KODI, item_id="43", keys=("tmdb:movie:603",))
         jellyfin = make_item(JELLYFIN, item_id="jf-603", keys=("tmdb:movie:603",))
         pairs, stats = build_pairs([kodi_a, kodi_b], [jellyfin])
-        self.assertEqual(len(pairs), 1)
-        self.assertEqual(stats.unmatched_kodi, 1)
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(sum(1 for p in pairs if p.duplicate), 1)
+        self.assertEqual({p.jellyfin.item_id for p in pairs}, {"jf-603"})
+        self.assertEqual(stats.unmatched_kodi, 0)
+        self.assertEqual(stats.matched_duplicates, 1)
 
     def test_episode_composite_match(self) -> None:
         kodi = make_item(

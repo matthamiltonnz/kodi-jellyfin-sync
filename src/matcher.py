@@ -119,6 +119,10 @@ def as_optional_int(value: object) -> int | None:
 
 def candidate_keys(pair: MatchPair) -> tuple[str, ...]:
     """All keys that could identify a matched pair (used for state migration)."""
+    if pair.duplicate:
+        # a duplicate copy shares the provider IDs of the primary pair but must
+        # keep its own baseline row
+        return (pair.key,)
     keys: list[str] = [pair.key, *pair.kodi.keys, *pair.jellyfin.keys]
     return tuple(dict.fromkeys(keys))
 
@@ -136,7 +140,11 @@ PATH_SCORE_RELPATH = 4
 
 def normalise_path(value: object) -> str:
     """Case-fold, URL-decode and tidy a file path / URL for comparison."""
-    text = urllib.parse.unquote(str(value or "").strip()).replace("\\", "/").casefold()
+    text = urllib.parse.unquote(str(value or "").strip()).replace("\\", "/")
+    if text.casefold().startswith("stack://"):
+        # Kodi multi-part file: "stack://part1 , part2" - compare the first part
+        text = text[len("stack://") :].split(" , ", 1)[0]
+    text = text.casefold()
     if "://" in text:
         scheme, rest = text.split("://", 1)
         return f"{scheme}://{_collapse_slashes(rest)}"
@@ -236,6 +244,7 @@ class MatchStats:
     unmatched_kodi: int
     unmatched_jellyfin: int
     matched_by_filename: int = 0
+    matched_duplicates: int = 0
 
 
 def build_pairs(
@@ -245,8 +254,9 @@ def build_pairs(
     *,
     mappings: Sequence[LibraryMapping] = (),
     filename_fallback: bool = True,
+    duplicate_copies: bool = True,
 ) -> tuple[list[MatchPair], MatchStats]:
-    """Pair Kodi items with Jellyfin items one-to-one.
+    """Pair Kodi items with Jellyfin items.
 
     Provider-ID keys are tried first, in priority order.  When a key resolves to
     several Jellyfin items (duplicate copies of a film, e.g. a 3D and a 1080p
@@ -257,6 +267,10 @@ def build_pairs(
     Items with no usable provider-ID match can optionally be paired by identical
     relative path / file name, but only inside a configured library mapping
     (``filename_fallback``).
+
+    Finally, with ``duplicate_copies``, extra Kodi copies of a title that is
+    already paired are attached to the same Jellyfin item (each with its own
+    state key) so every Kodi copy follows the synced watch state.
     """
     index: dict[str, list[MediaItem]] = defaultdict(list)
     for item in jellyfin_items:
@@ -282,13 +296,31 @@ def build_pairs(
         pairs.append(MatchPair(key=key, kodi=kodi_item, jellyfin=jellyfin_item))
 
     matched_by_filename = 0
+    filename_pairs: list[MatchPair] = []
     if filename_fallback and mappings and unmatched_kodi:
-        for pair in _match_by_filename(
+        filename_pairs = _match_by_filename(
             unmatched_kodi, jellyfin_items, matched_jellyfin, mappings, logger
-        ):
+        )
+        for pair in filename_pairs:
             matched_jellyfin.add(pair.jellyfin.item_id)
             pairs.append(pair)
-            matched_by_filename += 1
+        matched_by_filename = len(filename_pairs)
+
+    duplicate_pairs: list[MatchPair] = []
+    if duplicate_copies:
+        already = {
+            (pair.kodi.media_type, pair.kodi.item_id) for pair in filename_pairs
+        }
+        leftovers = [
+            item
+            for item in unmatched_kodi
+            if (item.media_type, item.item_id) not in already
+        ]
+        if leftovers:
+            duplicate_pairs = _match_duplicate_copies(
+                leftovers, ordered_index, pairs, mappings, logger
+            )
+            pairs.extend(duplicate_pairs)
 
     stats = MatchStats(
         kodi_total=len(kodi_items),
@@ -297,6 +329,7 @@ def build_pairs(
         unmatched_kodi=len(kodi_items) - len(pairs),
         unmatched_jellyfin=len(jellyfin_items) - len(matched_jellyfin),
         matched_by_filename=matched_by_filename,
+        matched_duplicates=len(duplicate_pairs),
     )
     return pairs, stats
 
@@ -403,3 +436,61 @@ def _match_by_filename(unmatched_kodi, jellyfin_items, matched_jellyfin, mapping
                 )
             break
     return pairs
+
+
+def _in_any_source(path: object, mappings: Sequence[LibraryMapping]) -> bool:
+    return any(relative_to(path, mapping.kodi_source) is not None for mapping in mappings)
+
+
+def _match_duplicate_copies(kodi_leftovers, ordered_index, pairs, mappings, logger):
+    """Attach extra Kodi copies of an already paired title to the shared item."""
+    owners: dict[str, MatchPair] = {
+        pair.jellyfin.item_id: pair for pair in pairs if not pair.duplicate
+    }
+    extra: list[MatchPair] = []
+    for kodi_item in kodi_leftovers:
+        if mappings and not _in_any_source(kodi_item.path, mappings):
+            continue
+        for key in kodi_item.keys:
+            candidates = [
+                (option, owners[option.item_id])
+                for option in ordered_index.get(key, ())
+                if option.item_id in owners
+                and owners[option.item_id].kodi.media_type == kodi_item.media_type
+            ]
+            if not candidates:
+                continue
+            chosen = None
+            if len(candidates) == 1:
+                chosen = candidates[0]
+            else:
+                scored = [
+                    (path_match_score(kodi_item.path, owner.kodi.path, mappings), option, owner)
+                    for option, owner in candidates
+                ]
+                best = max(score for score, _option, _owner in scored)
+                winners = [
+                    (option, owner) for score, option, owner in scored if score == best
+                ]
+                if len(winners) == 1:
+                    chosen = winners[0]
+            if chosen is None:
+                continue
+            jellyfin_item, owner = chosen
+            extra.append(
+                MatchPair(
+                    key=f"{key}#kodi:{kodi_item.media_type}:{kodi_item.item_id}",
+                    kodi=kodi_item,
+                    jellyfin=jellyfin_item,
+                    duplicate=True,
+                )
+            )
+            if logger is not None:
+                logger.debug(
+                    "Kodi %s %s is another copy of %s - sharing the Jellyfin item",
+                    kodi_item.media_type,
+                    kodi_item.display,
+                    owner.kodi.display,
+                )
+            break
+    return extra

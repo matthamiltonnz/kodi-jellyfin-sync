@@ -49,6 +49,7 @@ class Config:
     enforce_library_mapping: bool = False
     libraries: tuple[LibraryMapping, ...] = ()
     filename_fallback: bool = True
+    duplicate_copies: bool = True
     log_level: str = "INFO"
 
     @property
@@ -76,6 +77,7 @@ _ENV_FIELDS: dict[str, str] = {
     "FIRST_SYNC_TIE_BREAK": "first_sync_tie_break",
     "ENFORCE_LIBRARY_MAPPING": "enforce_library_mapping",
     "FILENAME_FALLBACK": "filename_fallback",
+    "DUPLICATE_COPIES": "duplicate_copies",
     "LOG_LEVEL": "log_level",
 }
 
@@ -110,7 +112,9 @@ _REQUIRED_FIELDS = {
     "jellyfin_api_key": "JELLYFIN_API_KEY",
     "jellyfin_user": "JELLYFIN_USER",
 }
-_BOOL_FIELDS = frozenset({"dry_run", "enforce_library_mapping", "filename_fallback"})
+_BOOL_FIELDS = frozenset(
+    {"dry_run", "enforce_library_mapping", "filename_fallback", "duplicate_copies"}
+)
 _INT_FIELDS = frozenset({"poll_interval_sec"})
 _FLOAT_FIELDS = frozenset({"http_timeout_sec", "resume_threshold_sec"})
 
@@ -267,6 +271,7 @@ def _build_config(values: Mapping[str, Any]) -> Config:
         enforce_library_mapping=bool(values.get("enforce_library_mapping", False)),
         libraries=tuple(values.get("libraries") or ()),
         filename_fallback=bool(values.get("filename_fallback", True)),
+        duplicate_copies=bool(values.get("duplicate_copies", True)),
         log_level=log_level,
     )
 

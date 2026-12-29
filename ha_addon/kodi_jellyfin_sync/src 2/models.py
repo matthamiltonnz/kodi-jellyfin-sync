@@ -64,6 +64,10 @@ class MatchPair:
     key: str
     kodi: MediaItem
     jellyfin: MediaItem
+    #: True when this Kodi item is an extra copy of a title that is already
+    #: paired (Kodi holds several files for the same film/show); the pair then
+    #: shares the Jellyfin item but keeps its own state key.
+    duplicate: bool = False
 
 
 @dataclass(frozen=True)

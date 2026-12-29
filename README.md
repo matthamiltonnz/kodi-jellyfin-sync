@@ -104,6 +104,7 @@ file simply re-baselines from the next cycle.
 | `first_sync_tie_break` | `FIRST_SYNC_TIE_BREAK` | `jellyfin` | Winner when there is no baseline and no timestamps (`kodi`/`jellyfin`) |
 | `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping |
 | `filename_fallback` | `FILENAME_FALLBACK` | `true` | Pair leftovers with no provider IDs by relative path / file name inside a mapped folder |
+| `duplicate_copies` | `DUPLICATE_COPIES` | `true` | Extra Kodi copies of an already matched title share the Jellyfin item |
 | `log_level` | `LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `libraries` | — (YAML only) | empty | Jellyfin-library ↔ Kodi-source mapping, see §5 |
 
@@ -214,6 +215,12 @@ normalised (trimmed, `tt…` lower-cased, numeric IDs stripped of leading zeros)
   be paired by identical relative path, or by a *unique* identical file name,
   but only inside a mapped folder. Disable with `filename_fallback: false`.
 * `filename_fallback` pairs show up in the cycle log as `matched=… (by_filename=N)`.
+* **Extra Kodi copies** (`duplicate_copies`, default on): Kodi often holds two
+  files for the same title (a 4K and a 1080p folder, a `stack://` two-part rip).
+  The first copy is paired normally; every further copy is attached to the same
+  Jellyfin item with its own state key (`tmdb:movie:15196#kodi:movie:4321`) so
+  *all* Kodi copies follow the synced watch state in both directions. Counted in
+  the log as `dupes=N`. Turn off if you would rather keep extra copies untouched.
 * Episodes frequently have no episode-level IDs on one side, so the composite
   `show + season + episode` keys are what usually does the work. Kodi show IDs
   come from `VideoLibrary.GetTVShows`, Jellyfin show IDs from the `Series` items.
