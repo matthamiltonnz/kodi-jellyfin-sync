@@ -105,6 +105,7 @@ file simply re-baselines from the next cycle.
 | `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping |
 | `filename_fallback` | `FILENAME_FALLBACK` | `true` | Pair leftovers with no provider IDs by relative path / file name inside a mapped folder |
 | `duplicate_copies` | `DUPLICATE_COPIES` | `true` | Extra Kodi copies of an already matched title share the Jellyfin item |
+| `kodi_maintenance` | `KODI_MAINTENANCE` | `none` | One-off Kodi library maintenance: `clean`, `scan`, `clean_and_scan` or `mirror` (Jellyfin drives the Kodi library); runs once per option change |
 | `log_level` | `LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `libraries` | — (YAML only) | empty | Jellyfin-library ↔ Kodi-source mapping, see §5 |
 
@@ -117,7 +118,14 @@ python -m src.main --config config.yaml            # continuous polling
 python -m src.main --config config.yaml --once     # one cycle, then exit (cron friendly)
 python -m src.main --config config.yaml --dry-run  # no writes, verbose intent logging
 python -m src.main --log-level DEBUG               # env-only config, verbose
+python -m src.main --once --kodi-clean --kodi-scan  # clean + rescan the Kodi library, then sync once
+python -m src.main --once --kodi-mirror             # Jellyfin drives the Kodi library, then sync once
 ```
+
+`--kodi-clean` / `--kodi-scan` map onto the `kodi_maintenance` option and run
+once (Kodi's `VideoLibrary.Clean` / `VideoLibrary.Scan`, no dialogs). The
+action is remembered in the state database, so it is not repeated on every
+cycle; change the option (or set it back to `none` and again) to run it again.
 
 `--config` is optional: without it the service reads `$SYNC_CONFIG` or
 `./config.yaml` if present, otherwise it is configured purely from environment
@@ -221,12 +229,31 @@ normalised (trimmed, `tt…` lower-cased, numeric IDs stripped of leading zeros)
   Jellyfin item with its own state key (`tmdb:movie:15196#kodi:movie:4321`) so
   *all* Kodi copies follow the synced watch state in both directions. Counted in
   the log as `dupes=N`. Turn off if you would rather keep extra copies untouched.
+  Copies scraped under an earlier folder or file name often carry only show-level
+  IDs, so a copy is also attached when its show, season, episode number *and*
+  episode title match the Jellyfin episode that already owns that slot (logged
+  at INFO, key `title:episode:…`). Jellyfin stays the source of truth.
 * Episodes frequently have no episode-level IDs on one side, so the composite
   `show + season + episode` keys are what usually does the work. Kodi show IDs
   come from `VideoLibrary.GetTVShows`, Jellyfin show IDs from the `Series` items.
 * Unmatched items are only counted (`unmatched_kodi`, `unmatched_jellyfin`) and
   logged at `DEBUG` (first few titles); run with `--log-level DEBUG` to see why
   something did not pair.
+* **Stale Kodi entries** (`kodi_maintenance`): Kodi indexes files by name, so a
+  renamed or moved file leaves the old entry behind until the library is
+  cleaned. Set the option to `clean`, `scan` or `clean_and_scan` (or run with
+  `--kodi-clean` / `--kodi-scan`): the service then calls Kodi's
+  `VideoLibrary.Clean` / `VideoLibrary.Scan` once, records the action in the
+  state database and carries on. Nothing is repeated on the next cycle; select
+  `none` and the action again to run it a second time.
+* **Jellyfin drives the Kodi library** (`kodi_maintenance: mirror`, or
+  `--kodi-mirror`): after a cycle has worked out the diff, every mapped Kodi
+  source whose library is missing Jellyfin items is cleaned and rescanned
+  (`VideoLibrary.Clean`, then `VideoLibrary.Scan` for that source path), so Kodi
+  picks those files up under their current names. Nothing is deleted from Kodi:
+  entries whose file is still on disk stay, and any that Kodi cannot pair with a
+  Jellyfin item (e.g. one file covering two episodes) are left untouched.
+  Watched/resume state continues to sync in both directions after the rescan.
 
 ## 7. Sync & conflict resolution
 

@@ -20,7 +20,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-from .models import LibraryMapping, MatchPair, MediaItem
+from .models import MEDIA_EPISODE, LibraryMapping, MatchPair, MediaItem
 
 _PROVIDER_ALIASES = {
     "tmdb": "tmdb",
@@ -442,15 +442,66 @@ def _in_any_source(path: object, mappings: Sequence[LibraryMapping]) -> bool:
     return any(relative_to(path, mapping.kodi_source) is not None for mapping in mappings)
 
 
+def _normalise_text(value: object) -> str:
+    """Lower-case, punctuation-free form of a show or episode title."""
+    text = str(value or "").lower()
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in text).split())
+
+
+def _episode_identity(item: MediaItem) -> tuple[str, int, int, str] | None:
+    """Identify an episode slot: show, season, episode number and title."""
+    if item.media_type != MEDIA_EPISODE:
+        return None
+    if item.season is None or item.episode is None:
+        return None
+    show = _normalise_text(item.show_title)
+    title = _normalise_text(item.title)
+    if not show or not title:
+        return None
+    return show, int(item.season), int(item.episode), title
+
+
+def _choose_duplicate(
+    kodi_item: MediaItem,
+    candidates: Sequence[tuple[MediaItem, MatchPair]],
+    mappings: Sequence[LibraryMapping],
+) -> tuple[MediaItem, MatchPair] | None:
+    """Pick the owner a leftover Kodi copy belongs to (unique, else by path)."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    scored = [
+        (path_match_score(kodi_item.path, owner.kodi.path, mappings), option, owner)
+        for option, owner in candidates
+    ]
+    best = max(score for score, _option, _owner in scored)
+    winners = [(option, owner) for score, option, owner in scored if score == best]
+    if len(winners) == 1:
+        return winners[0]
+    return None
+
+
 def _match_duplicate_copies(kodi_leftovers, ordered_index, pairs, mappings, logger):
     """Attach extra Kodi copies of an already paired title to the shared item."""
     owners: dict[str, MatchPair] = {
         pair.jellyfin.item_id: pair for pair in pairs if not pair.duplicate
     }
+    #: Jellyfin items that already own a state key, by episode slot.  Covers Kodi
+    #: copies that only carry show level IDs (or none at all) because they were
+    #: scraped under an earlier folder or file name.
+    owned_by_identity: dict[tuple[str, int, int, str], list[MediaItem]] = defaultdict(list)
+    for owner in owners.values():
+        identity = _episode_identity(owner.jellyfin)
+        if identity is not None:
+            owned_by_identity[identity].append(owner.jellyfin)
+
     extra: list[MatchPair] = []
     for kodi_item in kodi_leftovers:
         if mappings and not _in_any_source(kodi_item.path, mappings):
             continue
+        chosen: tuple[MediaItem, MatchPair] | None = None
+        matched_key = ""
         for key in kodi_item.keys:
             candidates = [
                 (option, owners[option.item_id])
@@ -460,37 +511,43 @@ def _match_duplicate_copies(kodi_leftovers, ordered_index, pairs, mappings, logg
             ]
             if not candidates:
                 continue
-            chosen = None
-            if len(candidates) == 1:
-                chosen = candidates[0]
-            else:
-                scored = [
-                    (path_match_score(kodi_item.path, owner.kodi.path, mappings), option, owner)
-                    for option, owner in candidates
-                ]
-                best = max(score for score, _option, _owner in scored)
-                winners = [
-                    (option, owner) for score, option, owner in scored if score == best
-                ]
-                if len(winners) == 1:
-                    chosen = winners[0]
-            if chosen is None:
-                continue
-            jellyfin_item, owner = chosen
-            extra.append(
-                MatchPair(
-                    key=f"{key}#kodi:{kodi_item.media_type}:{kodi_item.item_id}",
-                    kodi=kodi_item,
-                    jellyfin=jellyfin_item,
-                    duplicate=True,
+            chosen = _choose_duplicate(kodi_item, candidates, mappings)
+            if chosen is not None:
+                matched_key = key
+                break
+        identity_key = ""
+        if chosen is None:
+            # Older Kodi copies may carry only show level IDs, so fall back to the
+            # episode slot.  The Jellyfin item already synced for that slot wins.
+            identity = _episode_identity(kodi_item)
+            slot = owned_by_identity.get(identity, []) if identity else []
+            candidates = [(option, owners[option.item_id]) for option in slot]
+            chosen = _choose_duplicate(kodi_item, candidates, mappings)
+            if chosen is not None and identity is not None:
+                identity_key = (
+                    f"title:{kodi_item.media_type}:{identity[0]}:"
+                    f"S{identity[1]:02d}E{identity[2]:02d}:{identity[3]}"
                 )
+        if chosen is None:
+            continue
+        jellyfin_item, owner = chosen
+        extra.append(
+            MatchPair(
+                key=(
+                    f"{identity_key or matched_key}"
+                    f"#kodi:{kodi_item.media_type}:{kodi_item.item_id}"
+                ),
+                kodi=kodi_item,
+                jellyfin=jellyfin_item,
+                duplicate=True,
             )
-            if logger is not None:
-                logger.debug(
-                    "Kodi %s %s is another copy of %s - sharing the Jellyfin item",
-                    kodi_item.media_type,
-                    kodi_item.display,
-                    owner.kodi.display,
-                )
-            break
+        )
+        if logger is not None:
+            log = logger.info if identity_key else logger.debug
+            log(
+                "Kodi %s %s is another copy of %s - sharing the Jellyfin item",
+                kodi_item.media_type,
+                kodi_item.display,
+                owner.kodi.display,
+            )
     return extra

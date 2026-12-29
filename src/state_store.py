@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS sync_state (
     last_played_utc TEXT,
     updated_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 _UPSERT = """
@@ -85,6 +90,22 @@ class StateStore:
     def count(self) -> int:
         row = self._conn.execute("SELECT COUNT(*) AS total FROM sync_state").fetchone()
         return int(row["total"]) if row is not None else 0
+
+    def get_meta(self, key: str) -> str | None:
+        """Read a service level flag (not per media item)."""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
+        return None if row is None else str(row["value"])
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Store a service level flag, e.g. the last applied maintenance action."""
+        self._conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+        self._conn.commit()
 
     # ----------------------------------------------------------------- writes
     def record(

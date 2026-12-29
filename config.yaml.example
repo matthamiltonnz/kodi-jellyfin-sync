@@ -24,6 +24,7 @@ first_sync_tie_break: jellyfin           # env: FIRST_SYNC_TIE_BREAK (kodi|jelly
 enforce_library_mapping: false           # env: ENFORCE_LIBRARY_MAPPING
 filename_fallback: true                  # env: FILENAME_FALLBACK (pair leftovers by file name, needs libraries)
 duplicate_copies: true                   # env: DUPLICATE_COPIES (extra Kodi copies share the matched Jellyfin item)
+kodi_maintenance: none                   # env: KODI_MAINTENANCE (none|clean|scan|clean_and_scan|mirror) - one-off Kodi library clean/scan; mirror lets Jellyfin drive the Kodi library. Runs once per change
 log_level: INFO                          # env: LOG_LEVEL
 
 # --- Library mapping --------------------------------------------------------

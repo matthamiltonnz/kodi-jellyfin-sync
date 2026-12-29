@@ -25,6 +25,10 @@ HA_OPTIONS_PATH = Path("/data/options.json")
 
 VALID_TIE_BREAKS = ("kodi", "jellyfin")
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+#: One-off Kodi library maintenance actions (see ``kodi_maintenance``).
+#: ``mirror`` lets Jellyfin drive the Kodi library: every mapped Kodi source that
+#: holds Jellyfin items Kodi is missing gets cleaned and rescanned.
+VALID_KODI_MAINTENANCE = ("none", "clean", "scan", "clean_and_scan", "mirror")
 
 
 class ConfigError(RuntimeError):
@@ -50,6 +54,7 @@ class Config:
     libraries: tuple[LibraryMapping, ...] = ()
     filename_fallback: bool = True
     duplicate_copies: bool = True
+    kodi_maintenance: str = "none"
     log_level: str = "INFO"
 
     @property
@@ -78,6 +83,8 @@ _ENV_FIELDS: dict[str, str] = {
     "ENFORCE_LIBRARY_MAPPING": "enforce_library_mapping",
     "FILENAME_FALLBACK": "filename_fallback",
     "DUPLICATE_COPIES": "duplicate_copies",
+    "KODI_MAINTENANCE": "kodi_maintenance",
+    "KODI_LIBRARY_MAINTENANCE": "kodi_maintenance",
     "LOG_LEVEL": "log_level",
 }
 
@@ -242,6 +249,12 @@ def _build_config(values: Mapping[str, Any]) -> Config:
         LOGGER.warning("unknown log_level %r - falling back to INFO", log_level)
         log_level = "INFO"
 
+    maintenance = str(values.get("kodi_maintenance") or "none").strip().lower()
+    if maintenance not in VALID_KODI_MAINTENANCE:
+        raise ConfigError(
+            f"kodi_maintenance must be one of {VALID_KODI_MAINTENANCE}, got {maintenance!r}"
+        )
+
     poll_interval = int(values.get("poll_interval_sec", 60))
     if poll_interval <= 0:
         raise ConfigError("poll_interval_sec must be greater than zero")
@@ -272,6 +285,7 @@ def _build_config(values: Mapping[str, Any]) -> Config:
         libraries=tuple(values.get("libraries") or ()),
         filename_fallback=bool(values.get("filename_fallback", True)),
         duplicate_copies=bool(values.get("duplicate_copies", True)),
+        kodi_maintenance=maintenance,
         log_level=log_level,
     )
 

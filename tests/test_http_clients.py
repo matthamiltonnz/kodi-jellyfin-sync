@@ -126,7 +126,12 @@ class MockHandler(BaseHTTPRequestHandler):
             result = {"episodes": self.state.kodi_episodes}
         elif method == "Player.GetActivePlayers":
             result = []
-        elif method in ("VideoLibrary.SetMovieDetails", "VideoLibrary.SetEpisodeDetails"):
+        elif method in (
+            "VideoLibrary.SetMovieDetails",
+            "VideoLibrary.SetEpisodeDetails",
+            "VideoLibrary.Clean",
+            "VideoLibrary.Scan",
+        ):
             self.state.kodi_writes.append({"method": method, "params": params})
             result = "OK"
         else:
@@ -201,6 +206,19 @@ class KodiClientHttpTests(MockServerTestCase):
         client = KodiClient(self.base, timeout=5)
         with self.assertRaises(KodiError):
             client._rpc("VideoLibrary.DoesNotExist")
+
+    def test_library_maintenance_commands(self) -> None:
+        client = KodiClient(self.base, timeout=5)
+
+        self.assertEqual(client.clean_video_library(), "OK")
+        self.assertEqual(client.scan_video_library(), "OK")
+
+        self.assertEqual(
+            [write["method"] for write in self.state.kodi_writes],
+            ["VideoLibrary.Clean", "VideoLibrary.Scan"],
+        )
+        self.assertEqual(self.state.kodi_writes[0]["params"], {"showdialogs": False})
+        self.assertEqual(self.state.kodi_writes[1]["params"], {"showdialogs": False})
 
     def test_unreachable_kodi_raises_unavailable(self) -> None:
         client = KodiClient("http://127.0.0.1:1", timeout=2)

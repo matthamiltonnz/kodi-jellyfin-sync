@@ -32,12 +32,23 @@ from .matcher import (
     episode_keys,
     movie_keys,
     normalize_provider_ids,
+    relative_to,
 )
 from .models import JELLYFIN, KODI, MEDIA_MOVIE, Decision, MatchPair, MediaItem
 from .state_store import StateStore, decide
 from .timeutil import format_jellyfin_datetime, format_kodi_datetime, seconds_to_ticks
 
 LOGGER = logging.getLogger("kodi-jellyfin-sync")
+
+#: One-off Kodi library maintenance actions (``kodi_maintenance`` option).
+MAINTENANCE_CLEAN = "clean"
+MAINTENANCE_SCAN = "scan"
+MAINTENANCE_CLEAN_AND_SCAN = "clean_and_scan"
+#: Jellyfin drives the Kodi library: clean, then rescan the mapped sources that
+#: hold Jellyfin items Kodi does not have yet.
+MAINTENANCE_MIRROR = "mirror"
+#: Remembers which maintenance action already ran so it only happens once.
+MAINTENANCE_META_KEY = "kodi_maintenance_applied"
 
 
 @dataclass
@@ -96,8 +107,128 @@ class SyncService:
         return self._jellyfin_user_id
 
     # ------------------------------------------------------------------ cycle
+    def _maybe_run_kodi_maintenance(self) -> None:
+        """Clean and/or rescan the Kodi video library once per option change.
+
+        Kodi indexes files by name, so renamed or moved files leave stale
+        entries behind until the library is cleaned and scanned again.  The
+        action is remembered in the state store, so selecting e.g.
+        ``clean_and_scan`` runs it on the next cycle only.
+        """
+        action = (self.config.kodi_maintenance or "none").strip().lower()
+        applied = self.store.get_meta(MAINTENANCE_META_KEY)
+        if action == MAINTENANCE_MIRROR:
+            # Needs the diff of both libraries: runs after matching.
+            return
+        if action == "none":
+            if applied not in (None, action):
+                self.store.set_meta(MAINTENANCE_META_KEY, action)
+                LOGGER.info("kodi_maintenance is none - no library maintenance due")
+            return
+        if applied == action:
+            return
+        if self.config.dry_run:
+            LOGGER.info("dry_run: would ask Kodi to run library maintenance %r", action)
+            return
+        self.store.set_meta(MAINTENANCE_META_KEY, action)
+        try:
+            self._run_kodi_maintenance(action)
+        except (KodiError, KodiUnavailable) as exc:
+            LOGGER.warning(
+                "Kodi library maintenance %r failed: %s (set kodi_maintenance to "
+                "none and back to retry)",
+                action,
+                exc,
+            )
+
+    def _run_kodi_maintenance(self, action: str) -> None:
+        if action in (MAINTENANCE_CLEAN, MAINTENANCE_CLEAN_AND_SCAN):
+            LOGGER.info(
+                "Kodi video library clean started - dropping entries whose files "
+                "were renamed or removed"
+            )
+            LOGGER.info(
+                "Kodi video library clean finished: %s",
+                self.kodi.clean_video_library(),
+            )
+        if action in (MAINTENANCE_SCAN, MAINTENANCE_CLEAN_AND_SCAN):
+            LOGGER.info(
+                "Kodi video library scan started - looking for new or renamed files"
+            )
+            LOGGER.info(
+                "Kodi video library scan finished: %s",
+                self.kodi.scan_video_library(),
+            )
+
+    def _maybe_mirror_kodi_library(
+        self,
+        jellyfin_items: Sequence[MediaItem],
+        pairs: Sequence[MatchPair],
+    ) -> None:
+        """Let Jellyfin drive the Kodi library when ``kodi_maintenance`` is mirror.
+
+        Every mapped Kodi source that holds Jellyfin items Kodi has no entry for
+        is cleaned and rescanned, so Kodi picks the files up under their current
+        names.  Watch state keeps syncing both ways afterwards.
+        """
+        action = (self.config.kodi_maintenance or "none").strip().lower()
+        if action != MAINTENANCE_MIRROR:
+            return
+        if self.store.get_meta(MAINTENANCE_META_KEY) == action:
+            return
+        if self.config.dry_run:
+            LOGGER.info("dry_run: would mirror the Jellyfin library into Kodi")
+            return
+        self.store.set_meta(MAINTENANCE_META_KEY, action)
+        try:
+            self._mirror_kodi_library(jellyfin_items, pairs)
+        except (KodiError, KodiUnavailable) as exc:
+            LOGGER.warning(
+                "Kodi library mirror failed: %s (set kodi_maintenance to none and "
+                "back to mirror to retry)",
+                exc,
+            )
+
+    def _mirror_kodi_library(
+        self,
+        jellyfin_items: Sequence[MediaItem],
+        pairs: Sequence[MatchPair],
+    ) -> None:
+        paired = {pair.jellyfin.item_id for pair in pairs}
+        missing = [item for item in jellyfin_items if item.item_id not in paired]
+        sources: list[str] = []
+        for mapping in self.config.libraries:
+            if mapping.kodi_source in sources:
+                continue
+            if any(relative_to(item.path, mapping.jellyfin_path) for item in missing):
+                sources.append(mapping.kodi_source)
+        if not sources:
+            LOGGER.info(
+                "Kodi library mirror: nothing to do, Kodi knows every Jellyfin item "
+                "(%d Jellyfin items without a Kodi counterpart)",
+                len(missing),
+            )
+            return
+        LOGGER.info(
+            "Kodi library mirror: %d Jellyfin items have no Kodi entry - cleaning "
+            "and rescanning %d Kodi source(s)",
+            len(missing),
+            len(sources),
+        )
+        LOGGER.info(
+            "Kodi video library clean finished: %s", self.kodi.clean_video_library()
+        )
+        for source in sources:
+            LOGGER.info("Kodi library mirror: scanning %s", source)
+            LOGGER.info(
+                "Kodi video library scan finished: %s",
+                self.kodi.scan_video_library(source),
+            )
+
     def run_cycle(self) -> CycleStats:
         stats = CycleStats()
+
+        self._maybe_run_kodi_maintenance()
 
         try:
             raw_kodi_movies = self.kodi.get_movies()
@@ -175,6 +306,8 @@ class SyncService:
                 active_jellyfin_ids=active_jellyfin_ids,
                 user_id=user_id,
             )
+
+        self._maybe_mirror_kodi_library(jellyfin_items, pairs)
 
         LOGGER.info(
             "cycle complete: matched=%d (by_filename=%d dupes=%d) pushed_to_kodi=%d "
@@ -543,6 +676,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--log-level",
         help="DEBUG/INFO/WARNING/ERROR (overrides config and environment)",
     )
+    parser.add_argument(
+        "--kodi-clean",
+        action="store_true",
+        help="ask Kodi to clean its video library, then carry on (stale entries)",
+    )
+    parser.add_argument(
+        "--kodi-scan",
+        action="store_true",
+        help="ask Kodi to rescan its video library, then carry on (new/renamed files)",
+    )
+    parser.add_argument(
+        "--kodi-mirror",
+        action="store_true",
+        help="let Jellyfin drive the Kodi library: clean and rescan the sources "
+        "that hold Jellyfin items Kodi is missing",
+    )
     return parser.parse_args(argv)
 
 
@@ -553,6 +702,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         overrides["dry_run"] = True
     if args.log_level:
         overrides["log_level"] = args.log_level
+    if args.kodi_clean or args.kodi_scan:
+        actions = []
+        if args.kodi_clean:
+            actions.append(MAINTENANCE_CLEAN)
+        if args.kodi_scan:
+            actions.append(MAINTENANCE_SCAN)
+        overrides["kodi_maintenance"] = "_and_".join(actions)
+    if args.kodi_mirror:
+        overrides["kodi_maintenance"] = MAINTENANCE_MIRROR
 
     try:
         config = load_config(args.config, overrides=overrides)
@@ -568,7 +726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     LOGGER.info(
         "starting sync: kodi=%s jellyfin=%s user=%s poll_interval=%ss "
-        "dry_run=%s timezone=%s resume_threshold=%ss",
+        "dry_run=%s timezone=%s resume_threshold=%ss kodi_maintenance=%s",
         config.kodi_url,
         config.jellyfin_url,
         config.jellyfin_user,
@@ -576,6 +734,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.dry_run,
         config.timezone,
         config.resume_threshold_sec,
+        config.kodi_maintenance,
     )
 
     service = SyncService(config)

@@ -74,14 +74,23 @@ class KodiClient:
         self._session = requests.Session()
 
     # ------------------------------------------------------------- transport
-    def _rpc(self, method: str, params: dict | None = None):
+    def _rpc(
+        self,
+        method: str,
+        params: dict | None = None,
+        *,
+        timeout: float | None = None,
+    ):
         payload: dict = {"jsonrpc": "2.0", "method": method, "id": 1}
         if params is not None:
             payload["params"] = params
 
         try:
             response = self._session.post(
-                self._url, json=payload, auth=self._auth, timeout=self._timeout
+                self._url,
+                json=payload,
+                auth=self._auth,
+                timeout=timeout or self._timeout,
             )
         except requests.RequestException as exc:
             raise KodiUnavailable(f"{self._url}: {exc}") from exc
@@ -173,6 +182,28 @@ class KodiClient:
         if resume is not None:
             params["resume"] = resume
         self._rpc("VideoLibrary.SetEpisodeDetails", params)
+
+    def clean_video_library(self, *, timeout: float = 600.0) -> str:
+        """Ask Kodi to clean the video library (drop entries whose files are gone).
+
+        Kodi indexes files by name, so a renamed or moved file leaves the old
+        entry behind until the library is cleaned.  ``VideoLibrary.Clean`` is
+        synchronous in Kodi: the call returns once the clean-up finished.
+        """
+        result = self._rpc(
+            "VideoLibrary.Clean", {"showdialogs": False}, timeout=timeout
+        )
+        return str(result) if result else "OK"
+
+    def scan_video_library(
+        self, directory: str | None = None, *, timeout: float = 1800.0
+    ) -> str:
+        """Ask Kodi to scan for new, renamed or moved video files."""
+        params: dict = {"showdialogs": False}
+        if directory:
+            params["directory"] = directory
+        result = self._rpc("VideoLibrary.Scan", params, timeout=timeout)
+        return str(result) if result else "OK"
 
 
 # ---------------------------------------------------------------- conversions
