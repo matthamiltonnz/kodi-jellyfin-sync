@@ -15,11 +15,12 @@ Canonical key shape (the key is also the primary key of the state store):
 from __future__ import annotations
 
 import re
+import urllib.parse
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-from .models import MatchPair, MediaItem
+from .models import LibraryMapping, MatchPair, MediaItem
 
 _PROVIDER_ALIASES = {
     "tmdb": "tmdb",
@@ -122,6 +123,109 @@ def candidate_keys(pair: MatchPair) -> tuple[str, ...]:
     return tuple(dict.fromkeys(keys))
 
 
+# --------------------------------------------------------------------------
+# Library-folder aware path scoring
+# --------------------------------------------------------------------------
+PATH_SCORE_EXCLUDED = -1
+PATH_SCORE_NONE = 0
+PATH_SCORE_STEM = 1
+PATH_SCORE_BASENAME = 2
+PATH_SCORE_RELPATH_NO_EXT = 3
+PATH_SCORE_RELPATH = 4
+
+
+def normalise_path(value: object) -> str:
+    """Case-fold, URL-decode and tidy a file path / URL for comparison."""
+    text = urllib.parse.unquote(str(value or "").strip()).replace("\\", "/").casefold()
+    if "://" in text:
+        scheme, rest = text.split("://", 1)
+        return f"{scheme}://{_collapse_slashes(rest)}"
+    return _collapse_slashes(text)
+
+
+def _collapse_slashes(text: str) -> str:
+    return re.sub(r"/{2,}", "/", text).rstrip("/")
+
+
+def relative_to(path: object, prefix: object) -> str | None:
+    """Return ``path`` relative to ``prefix`` (normalised) or ``None``."""
+    normalised_path = normalise_path(path)
+    normalised_prefix = normalise_path(prefix)
+    if not normalised_path or not normalised_prefix:
+        return None
+    if normalised_path == normalised_prefix:
+        return ""
+    if normalised_path.startswith(f"{normalised_prefix}/"):
+        return normalised_path[len(normalised_prefix) + 1 :]
+    return None
+
+
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def _strip_extension(name: str) -> str:
+    stem, dot, _suffix = name.rpartition(".")
+    return stem if dot and stem else name
+
+
+def mapping_relative_paths(
+    kodi_path: object,
+    jellyfin_path: object,
+    mappings: Sequence[LibraryMapping],
+) -> tuple[str, str] | None:
+    """Return ``(kodi_rel, jellyfin_rel)`` for the first mapping holding both."""
+    for mapping in mappings:
+        kodi_rel = relative_to(kodi_path, mapping.kodi_source)
+        if kodi_rel is None:
+            continue
+        jellyfin_rel = relative_to(jellyfin_path, mapping.jellyfin_path)
+        if jellyfin_rel is None:
+            continue
+        return kodi_rel, jellyfin_rel
+    return None
+
+
+def path_match_score(
+    kodi_path: object,
+    jellyfin_path: object,
+    mappings: Sequence[LibraryMapping] = (),
+) -> int:
+    """How well two file paths agree, given the configured library mapping.
+
+    ``PATH_SCORE_EXCLUDED`` means the pair straddles different library folders
+    and must not be matched while mappings are configured.
+    """
+    if not kodi_path or not jellyfin_path:
+        return PATH_SCORE_NONE
+
+    if mappings:
+        pair = mapping_relative_paths(kodi_path, jellyfin_path, mappings)
+        if pair is None:
+            return PATH_SCORE_EXCLUDED
+        kodi_rel, jellyfin_rel = pair
+        if not kodi_rel or not jellyfin_rel:
+            return PATH_SCORE_NONE
+        if kodi_rel == jellyfin_rel:
+            return PATH_SCORE_RELPATH
+        if _strip_extension(kodi_rel) == _strip_extension(jellyfin_rel):
+            return PATH_SCORE_RELPATH_NO_EXT
+        kodi_name, jellyfin_name = _basename(kodi_rel), _basename(jellyfin_rel)
+        if kodi_name == jellyfin_name:
+            return PATH_SCORE_BASENAME
+        if _strip_extension(kodi_name) == _strip_extension(jellyfin_name):
+            return PATH_SCORE_STEM
+        return PATH_SCORE_NONE
+
+    kodi_name = _basename(normalise_path(kodi_path))
+    jellyfin_name = _basename(normalise_path(jellyfin_path))
+    if kodi_name == jellyfin_name:
+        return PATH_SCORE_BASENAME
+    if _strip_extension(kodi_name) == _strip_extension(jellyfin_name):
+        return PATH_SCORE_STEM
+    return PATH_SCORE_NONE
+
+
 @dataclass(frozen=True)
 class MatchStats:
     """Counters describing the outcome of a matching run."""
@@ -131,18 +235,28 @@ class MatchStats:
     matched: int
     unmatched_kodi: int
     unmatched_jellyfin: int
+    matched_by_filename: int = 0
 
 
 def build_pairs(
     kodi_items: Sequence[MediaItem],
     jellyfin_items: Sequence[MediaItem],
     logger=None,
+    *,
+    mappings: Sequence[LibraryMapping] = (),
+    filename_fallback: bool = True,
 ) -> tuple[list[MatchPair], MatchStats]:
-    """Pair Kodi items with Jellyfin items one-to-one using provider IDs.
+    """Pair Kodi items with Jellyfin items one-to-one.
 
-    Keys are tried in priority order. A key that resolves to more than one
-    Jellyfin item is ambiguous and skipped (the next key is tried) so
-    duplicated library entries never cause a wrong write.
+    Provider-ID keys are tried first, in priority order.  When a key resolves to
+    several Jellyfin items (duplicate copies of a film, e.g. a 3D and a 1080p
+    release) the candidates are ranked with :func:`path_match_score`, so the
+    copy inside the mapped library folder - and with the same relative file
+    name - wins.  Anything that stays ambiguous is skipped.
+
+    Items with no usable provider-ID match can optionally be paired by identical
+    relative path / file name, but only inside a configured library mapping
+    (``filename_fallback``).
     """
     index: dict[str, list[MediaItem]] = defaultdict(list)
     for item in jellyfin_items:
@@ -154,35 +268,27 @@ def build_pairs(
 
     matched_jellyfin: set[str] = set()
     pairs: list[MatchPair] = []
-    for kodi_item in sorted(kodi_items, key=lambda item: (item.media_type, item.item_id)):
-        chosen: tuple[str, MediaItem] | None = None
-        for key in kodi_item.keys:
-            options = [
-                candidate
-                for candidate in ordered_index.get(key, ())
-                if candidate.item_id not in matched_jellyfin
-            ]
-            if not options:
-                continue
-            if len(options) > 1:
-                if logger is not None:
-                    logger.warning(
-                        "ambiguous match for Kodi %s %s on key %s (%d Jellyfin items)"
-                        " - trying next key",
-                        kodi_item.media_type,
-                        kodi_item.display,
-                        key,
-                        len(options),
-                    )
-                continue
-            chosen = (key, options[0])
-            break
+    unmatched_kodi: list[MediaItem] = []
 
+    for kodi_item in sorted(kodi_items, key=lambda item: (item.media_type, item.item_id)):
+        chosen = _match_by_provider_ids(
+            kodi_item, ordered_index, matched_jellyfin, mappings, logger
+        )
         if chosen is None:
+            unmatched_kodi.append(kodi_item)
             continue
         key, jellyfin_item = chosen
         matched_jellyfin.add(jellyfin_item.item_id)
         pairs.append(MatchPair(key=key, kodi=kodi_item, jellyfin=jellyfin_item))
+
+    matched_by_filename = 0
+    if filename_fallback and mappings and unmatched_kodi:
+        for pair in _match_by_filename(
+            unmatched_kodi, jellyfin_items, matched_jellyfin, mappings, logger
+        ):
+            matched_jellyfin.add(pair.jellyfin.item_id)
+            pairs.append(pair)
+            matched_by_filename += 1
 
     stats = MatchStats(
         kodi_total=len(kodi_items),
@@ -190,5 +296,110 @@ def build_pairs(
         matched=len(pairs),
         unmatched_kodi=len(kodi_items) - len(pairs),
         unmatched_jellyfin=len(jellyfin_items) - len(matched_jellyfin),
+        matched_by_filename=matched_by_filename,
     )
     return pairs, stats
+
+
+def _match_by_provider_ids(kodi_item, ordered_index, matched_jellyfin, mappings, logger):
+    """First provider-ID key that yields exactly one candidate (after ranking)."""
+    for key in kodi_item.keys:
+        options = [
+            candidate
+            for candidate in ordered_index.get(key, ())
+            if candidate.item_id not in matched_jellyfin
+        ]
+        if not options:
+            continue
+        if len(options) == 1:
+            return key, options[0]
+
+        winner = _disambiguate(kodi_item, options, mappings)
+        if winner is not None:
+            return key, winner
+
+        if logger is not None:
+            logger.warning(
+                "ambiguous match for Kodi %s %s on key %s (%d Jellyfin items) - "
+                "trying next key (configure 'libraries' to disambiguate by folder/file name)",
+                kodi_item.media_type,
+                kodi_item.display,
+                key,
+                len(options),
+            )
+    return None
+
+
+def _disambiguate(kodi_item, options, mappings):
+    """Pick the single best candidate for a duplicated provider ID."""
+    if not mappings:
+        return None
+    scored = [
+        (path_match_score(kodi_item.path, option.path, mappings), option)
+        for option in options
+    ]
+    scored = [(score, option) for score, option in scored if score >= 0]
+    if len(scored) == 1:
+        # only one copy lives in the library folder that holds the Kodi file
+        return scored[0][1]
+    if len(scored) > 1:
+        best = max(score for score, _option in scored)
+        winners = [option for score, option in scored if score == best]
+        if best >= PATH_SCORE_STEM and len(winners) == 1:
+            return winners[0]
+    return None
+
+
+def _match_by_filename(unmatched_kodi, jellyfin_items, matched_jellyfin, mappings, logger):
+    """Last-resort pairing of leftover items by relative path / file name."""
+    remaining = [item for item in jellyfin_items if item.item_id not in matched_jellyfin]
+    if not remaining:
+        return []
+
+    by_path: dict[str, list[MediaItem]] = defaultdict(list)
+    by_name: dict[str, list[MediaItem]] = defaultdict(list)
+    for item in remaining:
+        for mapping in mappings:
+            rel = relative_to(item.path, mapping.jellyfin_path)
+            if rel is None:
+                continue
+            if rel:
+                prefix = normalise_path(mapping.jellyfin_path)
+                by_path[f"{prefix}|{rel}"].append(item)
+                by_name[f"{prefix}|{_basename(rel)}"].append(item)
+            break
+
+    pairs: list[MatchPair] = []
+    for kodi_item in unmatched_kodi:
+        for mapping in mappings:
+            kodi_rel = relative_to(kodi_item.path, mapping.kodi_source)
+            if not kodi_rel:
+                continue
+            prefix = normalise_path(mapping.jellyfin_path)
+            options = [
+                candidate
+                for candidate in by_path.get(f"{prefix}|{kodi_rel}", ())
+                if candidate.item_id not in matched_jellyfin
+            ]
+            key = f"file:{kodi_item.media_type}:{kodi_rel}"
+            if len(options) != 1:
+                options = [
+                    candidate
+                    for candidate in by_name.get(f"{prefix}|{_basename(kodi_rel)}", ())
+                    if candidate.item_id not in matched_jellyfin
+                ]
+                key = f"file:{kodi_item.media_type}:{_basename(kodi_rel)}"
+            if len(options) != 1:
+                break
+            chosen = options[0]
+            matched_jellyfin.add(chosen.item_id)
+            pairs.append(MatchPair(key=key, kodi=kodi_item, jellyfin=chosen))
+            if logger is not None:
+                logger.info(
+                    "matched %s %s by file name inside library %r",
+                    kodi_item.media_type,
+                    kodi_item.display,
+                    mapping.jellyfin_library or mapping.jellyfin_path,
+                )
+            break
+    return pairs

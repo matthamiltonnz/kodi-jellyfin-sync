@@ -45,6 +45,7 @@ class CycleStats:
     """Counters for a single poll cycle (used for logs and tests)."""
 
     matched: int = 0
+    matched_by_filename: int = 0
     pushed_to_kodi: int = 0
     pushed_to_jellyfin: int = 0
     skipped_active: int = 0
@@ -139,8 +140,15 @@ class SyncService:
             for raw in raw_jellyfin_episodes
         ]
 
-        pairs, match_stats = build_pairs(kodi_items, jellyfin_items, logger=LOGGER)
+        pairs, match_stats = build_pairs(
+            kodi_items,
+            jellyfin_items,
+            logger=LOGGER,
+            mappings=self.config.libraries,
+            filename_fallback=self.config.filename_fallback,
+        )
         stats.matched = match_stats.matched
+        stats.matched_by_filename = match_stats.matched_by_filename
         stats.unmatched_kodi = match_stats.unmatched_kodi
         stats.unmatched_jellyfin = match_stats.unmatched_jellyfin
 
@@ -166,10 +174,11 @@ class SyncService:
             )
 
         LOGGER.info(
-            "cycle complete: matched=%d pushed_to_kodi=%d pushed_to_jellyfin=%d "
-            "conflicts=%d active_skipped=%d unchanged=%d failures=%d "
-            "unmatched_kodi=%d unmatched_jellyfin=%d",
+            "cycle complete: matched=%d (by_filename=%d) pushed_to_kodi=%d "
+            "pushed_to_jellyfin=%d conflicts=%d active_skipped=%d unchanged=%d "
+            "failures=%d unmatched_kodi=%d unmatched_jellyfin=%d",
             stats.matched,
+            stats.matched_by_filename,
             stats.pushed_to_kodi,
             stats.pushed_to_jellyfin,
             stats.conflicts,

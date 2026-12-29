@@ -12,6 +12,21 @@ MEDIA_EPISODE = "episode"
 
 
 @dataclass(frozen=True)
+class LibraryMapping:
+    """Maps a Jellyfin library folder to the Kodi source holding the same files.
+
+    Jellyfin sees the files as ``/mnt/...`` paths, Kodi plays them over
+    ``nfs://...``.  The mapping lets the matcher relate both sides
+    (``jellyfin_path`` <-> ``kodi_source``), which is what makes it possible to
+    disambiguate duplicate provider IDs and to fall back to file names.
+    """
+
+    jellyfin_library: str = ""
+    jellyfin_path: str = ""
+    kodi_source: str = ""
+
+
+@dataclass(frozen=True)
 class MediaItem:
     """Normalized view of a movie or episode coming from either library."""
 

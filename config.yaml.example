@@ -22,13 +22,20 @@ timezone: Pacific/Auckland               # env: SYNC_TIMEZONE (falls back to TZ)
 dry_run: false                            # env: DRY_RUN
 first_sync_tie_break: jellyfin           # env: FIRST_SYNC_TIE_BREAK (kodi|jellyfin)
 enforce_library_mapping: false           # env: ENFORCE_LIBRARY_MAPPING
+filename_fallback: true                  # env: FILENAME_FALLBACK (pair leftovers by file name, needs libraries)
 log_level: INFO                          # env: LOG_LEVEL
 
-# --- Library mapping (diagnostics / optional filtering) -------------------
+# --- Library mapping --------------------------------------------------------
 # Jellyfin indexes the files from its own mounts, Kodi plays the same folders
-# over NFS.  Matching is done on TMDB/TVDB/IMDb IDs, never on paths - this
-# section only lets the service report per-library match counts and, when
-# enforce_library_mapping is true, refuse to sync items outside these folders.
+# over NFS.  Matching is still done on TMDB/TVDB/IMDb IDs first; this mapping
+# lets the service relate the two sides so that
+#   * duplicate provider IDs (e.g. a 3D and a 1080p copy of the same film) are
+#     resolved to the copy that lives in the matching folder / has the same
+#     file name, and
+#   * leftovers with no IDs can be paired by relative path / file name
+#     (filename_fallback: true).
+# It also drives the per-library diagnostics and, with
+# enforce_library_mapping: true, refuses to sync items outside these folders.
 libraries:
   - jellyfin_library: Movies
     jellyfin_path: /mnt/media/movies     # path prefix as Jellyfin sees it (Item.Path)

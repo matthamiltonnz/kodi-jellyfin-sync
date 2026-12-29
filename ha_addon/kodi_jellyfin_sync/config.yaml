@@ -1,5 +1,5 @@
 name: Kodi Jellyfin Sync
-version: "1.0.0"
+version: "1.1.0"
 slug: kodi_jellyfin_sync
 description: Two-way sync of watched state and resume position between Kodi (OSMC) and Jellyfin
 url: https://github.com/matthamiltonnz/kodi-jellyfin-sync
@@ -23,7 +23,10 @@ options:
   state_db_path: /data/sync_state.db
   dry_run: true
   first_sync_tie_break: jellyfin
+  enforce_library_mapping: false
+  filename_fallback: true
   log_level: INFO
+  libraries: []
 schema:
   kodi_url: url
   kodi_user: str
@@ -38,4 +41,10 @@ schema:
   state_db_path: str
   dry_run: bool
   first_sync_tie_break: list(kodi|jellyfin)
+  enforce_library_mapping: bool
+  filename_fallback: bool
   log_level: list(DEBUG|INFO|WARNING|ERROR)
+  libraries:
+    - jellyfin_library: str
+      jellyfin_path: str
+      kodi_source: str

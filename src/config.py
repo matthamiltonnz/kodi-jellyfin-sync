@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .models import LibraryMapping
+
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = "config.yaml"
@@ -27,19 +29,6 @@ VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 class ConfigError(RuntimeError):
     """Raised when the configuration is missing or invalid."""
-
-
-@dataclass(frozen=True)
-class LibraryMapping:
-    """Maps a Jellyfin library to the Kodi source holding the same media.
-
-    Used for diagnostics (and optional strict filtering) - matching itself is
-    always done on provider IDs, never on paths.
-    """
-
-    jellyfin_library: str = ""
-    jellyfin_path: str = ""
-    kodi_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -59,6 +48,7 @@ class Config:
     first_sync_tie_break: str = "jellyfin"
     enforce_library_mapping: bool = False
     libraries: tuple[LibraryMapping, ...] = ()
+    filename_fallback: bool = True
     log_level: str = "INFO"
 
     @property
@@ -85,6 +75,7 @@ _ENV_FIELDS: dict[str, str] = {
     "SYNC_TIMEZONE": "timezone",
     "FIRST_SYNC_TIE_BREAK": "first_sync_tie_break",
     "ENFORCE_LIBRARY_MAPPING": "enforce_library_mapping",
+    "FILENAME_FALLBACK": "filename_fallback",
     "LOG_LEVEL": "log_level",
 }
 
@@ -119,7 +110,7 @@ _REQUIRED_FIELDS = {
     "jellyfin_api_key": "JELLYFIN_API_KEY",
     "jellyfin_user": "JELLYFIN_USER",
 }
-_BOOL_FIELDS = frozenset({"dry_run", "enforce_library_mapping"})
+_BOOL_FIELDS = frozenset({"dry_run", "enforce_library_mapping", "filename_fallback"})
 _INT_FIELDS = frozenset({"poll_interval_sec"})
 _FLOAT_FIELDS = frozenset({"http_timeout_sec", "resume_threshold_sec"})
 
@@ -275,6 +266,7 @@ def _build_config(values: Mapping[str, Any]) -> Config:
         first_sync_tie_break=tie_break,
         enforce_library_mapping=bool(values.get("enforce_library_mapping", False)),
         libraries=tuple(values.get("libraries") or ()),
+        filename_fallback=bool(values.get("filename_fallback", True)),
         log_level=log_level,
     )
 

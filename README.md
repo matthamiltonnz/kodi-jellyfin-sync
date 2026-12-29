@@ -103,6 +103,7 @@ file simply re-baselines from the next cycle.
 | `dry_run` | `DRY_RUN` | `false` | Log intended mutations, write nothing |
 | `first_sync_tie_break` | `FIRST_SYNC_TIE_BREAK` | `jellyfin` | Winner when there is no baseline and no timestamps (`kodi`/`jellyfin`) |
 | `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping |
+| `filename_fallback` | `FILENAME_FALLBACK` | `true` | Pair leftovers with no provider IDs by relative path / file name inside a mapped folder |
 | `log_level` | `LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
 | `libraries` | — (YAML only) | empty | Jellyfin-library ↔ Kodi-source mapping, see §5 |
 
@@ -145,10 +146,19 @@ Drop `--dry-run` (or set `DRY_RUN=false`) once those look right.
 Kodi and Jellyfin each have their own library, and they reach the media by
 different routes: Jellyfin indexes e.g. `/mnt/media/movies` (a folder mapped to a
 Home Assistant/Jellyfin media folder), while Kodi plays the same folder over NFS
-(`nfs://nas/movies`). Because matching is done on provider IDs, the mapping is
-**not required for correctness** — it exists for two reasons:
+(`nfs://nas/movies`). The mapping is what lets the service relate the two
+sides, and it does three jobs:
 
-1. **Diagnostics.** On the first successful cycle the service logs, per mapping,
+1. **Disambiguating duplicate provider IDs.** If the same TMDB/IMDb ID exists
+   twice in Jellyfin (a 3D copy and a 1080p copy, say), the candidate that lives
+   in the *mapped* folder — and has the same relative path or file name — wins.
+   That is what turns `ambiguous match for Kodi movie Aquaman … (2 Jellyfin
+   items)` into a clean one-to-one pair.
+2. **Last-resort file-name matching.** With `filename_fallback: true`, items that
+   have no usable provider IDs at all are paired by identical relative path, or
+   failing that by a *unique* identical file name, inside the mapped folders.
+3. **Diagnostics and optional hard filter.** On the first successful cycle the
+   service logs, per mapping,
 
    ```text
    library mapping 'Movies': kodi_items=812 jellyfin_items=815 matched=809
@@ -156,7 +166,7 @@ Home Assistant/Jellyfin media folder), while Kodi plays the same folder over NFS
 
    plus a `WARNING` if either side yields 0 items (a typo in a path prefix, or an
    unmapped library). This is how you confirm the mapping is right.
-2. **Optional hard filter.** With `enforce_library_mapping: true`, items whose
+4. **Optional hard filter.** With `enforce_library_mapping: true`, items whose
    Kodi `file` does not start with one of the `kodi_source` prefixes **or** whose
    Jellyfin `Path` does not start with one of the `jellyfin_path` prefixes are
    skipped (counted as `skipped_unmapped`). Handy if one Jellyfin library holds
@@ -186,8 +196,24 @@ normalised (trimmed, `tt…` lower-cased, numeric IDs stripped of leading zeros)
 | Episode | `tvdb:episode:{id}` → `tmdb:episode:{id}` → `tmdb:show:{id}:S01E02` → `tvdb:show:{id}:S01E02` → `imdb:show:{id}:S01E02` |
 
 * The first key that resolves to exactly one Jellyfin item wins. If a key maps to
-  several Jellyfin items (duplicate library entries) it is treated as ambiguous
-  and the next key is tried; nothing is guessed.
+  several Jellyfin items (duplicate copies of the same title), the copies are
+  ranked using the `libraries` mapping and their file names:
+
+  | score | meaning |
+  | --- | --- |
+  | 4 | same path relative to the mapped folders |
+  | 3 | same relative path, extension differs (`mkv` vs `mp4`) |
+  | 2 | same file name, different sub-folder |
+  | 1 | same file name ignoring the extension |
+  | 0 | nothing in common |
+  | −1 | the copies live in *different* mapped folders → candidate excluded |
+
+  The unique best candidate wins; a tie is logged as a warning and the next key
+  is tried — nothing is guessed.
+* After the provider-ID pass, leftover items (no usable IDs on either side) can
+  be paired by identical relative path, or by a *unique* identical file name,
+  but only inside a mapped folder. Disable with `filename_fallback: false`.
+* `filename_fallback` pairs show up in the cycle log as `matched=… (by_filename=N)`.
 * Episodes frequently have no episode-level IDs on one side, so the composite
   `show + season + episode` keys are what usually does the work. Kodi show IDs
   come from `VideoLibrary.GetTVShows`, Jellyfin show IDs from the `Series` items.
@@ -325,10 +351,23 @@ Notes from a real Supervisor 2026.12 deployment:
 * Supervisor caches the app's parsed config, so after editing `config.yaml` run
   `ha apps reload` and reinstall (or restart Supervisor) before the new
   options/schema take effect.
-* the `libraries` / `enforce_library_mapping` options are **not** exposed in the
-  app's option form (nested optional schema), so library-mapping diagnostics are
-  only available when running from YAML (Docker Compose / bare metal). Matching
-  itself is provider-ID based and works without them.
+* `libraries` is a list option in the app's option form (defaults to `[]`); it
+  must stay in `options:` as well as `schema:` — Supervisor reports
+  "Missing option 'libraries'" if a schema key has no default value. Each entry
+  needs all three keys: `jellyfin_library`, `jellyfin_path`, `kodi_source`.
+  Typical deployment (Jellyfin library locations on the left, Kodi video sources
+  on the right):
+
+  ```json
+  "libraries": [
+    {"jellyfin_library": "Movies", "jellyfin_path": "/media/Multimedia/Videos/Downloaded Movies", "kodi_source": "nfs://192.168.1.10/Multimedia/Videos/Downloaded Movies"},
+    {"jellyfin_library": "Movies", "jellyfin_path": "/media/QNAP/Downloaded 3D Movies", "kodi_source": "nfs://192.168.1.10/Multimedia/Videos/Downloaded 3D Movies"},
+    {"jellyfin_library": "Shows", "jellyfin_path": "/media/QNAP/TV", "kodi_source": "nfs://192.168.1.11/Media/TV"}
+  ]
+  ```
+
+  Get the Jellyfin side from `GET /Library/VirtualFolders` (`Locations`) and the
+  Kodi side from the video sources in `sources.xml` (`Files.GetSources`).
 * Jellyfin API generations: 10.8 (legacy `/Users/{userId}/...` routes) and
   10.9+/12.x (`/Items?userId=`, `/UserItems/{id}/UserData`,
   `/UserPlayedItems/{id}`); the client probes once and then sticks to the style
