@@ -546,6 +546,54 @@ class SyncService:
                     mapping.jellyfin_path,
                 )
 
+        self._log_mapping_coverage(kodi_items, jellyfin_items)
+
+    def _log_mapping_coverage(
+        self,
+        kodi_items: Sequence[MediaItem],
+        jellyfin_items: Sequence[MediaItem],
+    ) -> None:
+        """Warn about items with a real path that no configured mapping covers.
+
+        Virtual Jellyfin episodes (extras and specials without a file) carry no
+        path and are ignored, so what is left is a genuine configuration gap
+        such as a library that moved to another share.
+        """
+        unmapped_jellyfin = [
+            item.path
+            for item in jellyfin_items
+            if item.path
+            and not any(
+                relative_to(item.path, mapping.jellyfin_path)
+                for mapping in self.config.libraries
+                if mapping.jellyfin_path
+            )
+        ]
+        if unmapped_jellyfin:
+            LOGGER.warning(
+                "%d Jellyfin items sit in a path no mapping covers (e.g. %s) - "
+                "add a libraries entry for it",
+                len(unmapped_jellyfin),
+                ", ".join(repr(path) for path in unmapped_jellyfin[:3]),
+            )
+        unmapped_kodi = [
+            item.path
+            for item in kodi_items
+            if item.path
+            and not any(
+                relative_to(item.path, mapping.kodi_source)
+                for mapping in self.config.libraries
+                if mapping.kodi_source
+            )
+        ]
+        if unmapped_kodi:
+            LOGGER.warning(
+                "%d Kodi items sit outside every mapped source (e.g. %s) - add a "
+                "libraries entry for it",
+                len(unmapped_kodi),
+                ", ".join(repr(path) for path in unmapped_kodi[:3]),
+            )
+
 
 # ------------------------------------------------------------ module helpers
 def active_kodi_identifiers(

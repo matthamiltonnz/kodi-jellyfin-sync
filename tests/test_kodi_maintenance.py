@@ -286,6 +286,89 @@ class KodiMirrorTests(unittest.TestCase):
         self.assertIsNone(self.store.get_meta(MAINTENANCE_META_KEY))
 
 
+class MappingCoverageTests(unittest.TestCase):
+    """Libraries without a mapping are called out so the gap gets noticed."""
+
+    def _service(self) -> SyncService:
+        config = Config(
+            kodi_url="http://kodi.local:8080",
+            jellyfin_url="http://jellyfin.local:8096",
+            jellyfin_api_key="token",
+            jellyfin_user="matt",
+            libraries=MAPPINGS,
+        )
+        store = StateStore(":memory:")
+        self.addCleanup(store.close)
+        return SyncService(config, kodi=FakeMaintenanceKodi(), store=store)
+
+    def test_items_in_an_unmapped_jellyfin_path_are_reported(self) -> None:
+        service = self._service()
+        outside = make_episode(
+            JELLYFIN,
+            "jf-3d",
+            show="Abominable",
+            season=1,
+            number=1,
+            title="Abominable",
+            keys=("tmdb:movie:1",),
+            path="/media/Multimedia/Videos/Downloaded 3D Movies/Abominable (2019)/a.iso",
+        )
+        inside = make_episode(
+            JELLYFIN,
+            "jf-in",
+            show="MobLand",
+            season=1,
+            number=1,
+            title="Stick or Twist",
+            keys=("tvdb:episode:1",),
+            path="/media/Multimedia/Videos/Downloaded TV/MobLand/x.mkv",
+        )
+        virtual = make_episode(
+            JELLYFIN,
+            "jf-virtual",
+            show="The Last of Us",
+            season=0,
+            number=1,
+            title="Inside the Episode",
+            keys=("tvdb:episode:2",),
+            path="",
+        )
+
+        with self.assertLogs("kodi-jellyfin-sync", level="WARNING") as logs:
+            service._log_mapping_coverage([], [outside, inside, virtual])
+
+        output = "\n".join(logs.output)
+        self.assertIn("1 Jellyfin items sit in a path no mapping covers", output)
+        self.assertIn("Downloaded 3D Movies", output)
+        self.assertNotIn("MobLand", output)
+
+    def test_fully_mapped_libraries_stay_quiet(self) -> None:
+        service = self._service()
+        inside = make_episode(
+            JELLYFIN,
+            "jf-in",
+            show="MobLand",
+            season=1,
+            number=1,
+            title="Stick or Twist",
+            keys=("tvdb:episode:1",),
+            path="/media/Multimedia/Videos/Downloaded TV/MobLand/x.mkv",
+        )
+        kodi = make_episode(
+            KODI,
+            "20",
+            show="MobLand",
+            season=1,
+            number=1,
+            title="Stick or Twist",
+            keys=("tvdb:episode:1",),
+            path="nfs://192.168.234.10/Multimedia/Videos/Downloaded TV/MobLand/x.mkv",
+        )
+
+        with self.assertNoLogs("kodi-jellyfin-sync", level="WARNING"):
+            service._log_mapping_coverage([kodi], [inside])
+
+
 class KodiMaintenanceConfigTests(unittest.TestCase):
     def test_option_is_validated(self) -> None:
         config = load_config(None, env={**BASE_ENV, "KODI_MAINTENANCE": "scan"})

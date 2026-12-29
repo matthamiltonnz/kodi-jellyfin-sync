@@ -174,7 +174,18 @@ sides, and it does three jobs:
    ```
 
    plus a `WARNING` if either side yields 0 items (a typo in a path prefix, or an
-   unmapped library). This is how you confirm the mapping is right.
+   unmapped library). This is how you confirm the mapping is right. After the
+   per-mapping lines the service also warns about anything that no mapping covers
+   at all, e.g. a library that moved to another share:
+
+   ```text
+   WARNING 35 Jellyfin items sit in a path no mapping covers
+           (e.g. '/media/Multimedia/Videos/Downloaded 3D Movies/…') -
+           add a libraries entry for it
+   ```
+
+   Jellyfin episodes without a file (extras and specials) carry no path and are
+   ignored by this check.
 4. **Optional hard filter.** With `enforce_library_mapping: true`, items whose
    Kodi `file` does not start with one of the `kodi_source` prefixes **or** whose
    Jellyfin `Path` does not start with one of the `jellyfin_path` prefixes are
