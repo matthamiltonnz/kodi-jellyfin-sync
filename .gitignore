@@ -1,5 +1,7 @@
 # local configuration and runtime state
-config.yaml
+# (anchored to the repo root: ha_addon/kodi_jellyfin_sync/config.yaml is the app
+# manifest and MUST be committed)
+/config.yaml
 *.db
 *.db-wal
 *.db-shm

@@ -1,0 +1,41 @@
+name: Kodi Jellyfin Sync
+version: "1.0.0"
+slug: kodi_jellyfin_sync
+description: Two-way sync of watched state and resume position between Kodi (OSMC) and Jellyfin
+url: https://github.com/matthamiltonnz/kodi-jellyfin-sync
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+options:
+  kodi_url: http://192.168.1.50:8080
+  kodi_user: kodi
+  kodi_password: ""
+  jellyfin_url: http://192.168.1.10:8096
+  jellyfin_api_key: ""
+  jellyfin_user: your-jellyfin-username
+  poll_interval_sec: 60
+  resume_threshold_sec: 15
+  http_timeout_sec: 20
+  timezone: Pacific/Auckland
+  state_db_path: /data/sync_state.db
+  dry_run: true
+  first_sync_tie_break: jellyfin
+  log_level: INFO
+schema:
+  kodi_url: url
+  kodi_user: str
+  kodi_password: password
+  jellyfin_url: url
+  jellyfin_api_key: password
+  jellyfin_user: str
+  poll_interval_sec: int(10,3600)
+  resume_threshold_sec: int(0,600)
+  http_timeout_sec: int(5,120)
+  timezone: str
+  state_db_path: str
+  dry_run: bool
+  first_sync_tie_break: list(kodi|jellyfin)
+  log_level: list(DEBUG|INFO|WARNING|ERROR)
