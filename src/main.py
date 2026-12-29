@@ -389,11 +389,14 @@ class SyncService:
                 )
             )
             LOGGER.info(
-                "library mapping %r: kodi_items=%d jellyfin_items=%d matched=%d",
+                "library mapping %r: kodi_items=%d jellyfin_items=%d matched=%d "
+                "(%s <-> %s)",
                 mapping.jellyfin_library or mapping.jellyfin_path or mapping.kodi_source,
                 kodi_count,
                 jellyfin_count,
                 matched,
+                mapping.jellyfin_path,
+                mapping.kodi_source,
             )
             if kodi_count == 0 or jellyfin_count == 0:
                 LOGGER.warning(
@@ -461,10 +464,14 @@ def _log_unmatched(
     pairs: Sequence[MatchPair],
 ) -> None:
     """DEBUG-only summary of items that did not pair (helps fix provider IDs)."""
-    matched_kodi = {pair.kodi.item_id for pair in pairs}
+    matched_kodi = {(pair.kodi.media_type, pair.kodi.item_id) for pair in pairs}
     matched_jellyfin = {pair.jellyfin.item_id for pair in pairs}
 
-    unmatched_kodi = [item for item in kodi_items if item.item_id not in matched_kodi]
+    unmatched_kodi = [
+        item
+        for item in kodi_items
+        if (item.media_type, item.item_id) not in matched_kodi
+    ]
     unmatched_jellyfin = [
         item for item in jellyfin_items if item.item_id not in matched_jellyfin
     ]
