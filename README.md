@@ -22,17 +22,22 @@ kodi-jellyfin-sync/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt        # requests, PyYAML
-├── config.example.yaml     # copy to config.yaml and edit
+├── config.yaml.example     # copy to config.yaml and edit
+├── repository.yaml         # makes this repo a Home Assistant app repository
 ├── README.md
 ├── src/
 │   ├── main.py             # entrypoint, polling loop, graceful shutdown, dry-run
-│   ├── config.py           # YAML + env config loading/validation
+│   ├── config.py           # YAML / HA options / env config loading + validation
 │   ├── kodi_client.py      # Kodi JSON-RPC wrapper + payload conversion
-│   ├── jellyfin_client.py  # Jellyfin REST wrapper + payload conversion
+│   ├── jellyfin_client.py  # Jellyfin REST wrapper (10.8 + 10.9+/12.x) + conversion
 │   ├── matcher.py          # provider-ID normalisation and pairing
 │   ├── state_store.py      # SQLite baseline store + 3-way diff engine
 │   ├── models.py           # shared dataclasses
 │   └── timeutil.py         # timezone-aware timestamp / ticks helpers
+├── ha_addon/
+│   └── kodi_jellyfin_sync/ # Home Assistant app (manifest, Dockerfile, src copy)
+├── scripts/                # prepare_ha_addon.sh, check_ha_addon_sync.sh
+├── .github/workflows/      # CI: pyflakes, tests, app-copy sync check
 └── tests/                  # stdlib unittest suite (no external test deps)
 ```
 
@@ -66,7 +71,7 @@ kodi-jellyfin-sync/
 
 ```bash
 cd kodi-jellyfin-sync
-cp config.example.yaml config.yaml     # optional if you set the env vars in compose
+cp config.yaml.example config.yaml     # optional if you set the env vars in compose
 # edit config.yaml and/or docker-compose.yml (KODI_URL, JELLYFIN_URL, keys, timezone)
 
 docker compose up -d --build
@@ -274,7 +279,27 @@ same box as a HA app (formerly "add-on"), managed by Supervisor:
 
 It is *not* a Jellyfin plugin or a Kodi add-on: the sync needs both APIs, so a
 separate process is the only place it can live. See
-`ha_addon/kodi_jellyfin_sync/README.md` for the packaging and install commands:
+`ha_addon/kodi_jellyfin_sync/README.md` for the packaging details.
+
+### Install from the app repository (recommended)
+
+This repo is itself a Home Assistant app repository (`repository.yaml`), so
+updates arrive through Home Assistant:
+
+```bash
+# Settings > Apps > Repositories > ⋮ > Repositories > Add
+#   https://github.com/matthamiltonnz/kodi-jellyfin-sync
+# then install "Kodi Jellyfin Sync" from the store, or on the CLI:
+TOKEN=$(cat /run/s6/container_environment/HASSIO_TOKEN)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"repository": "https://github.com/matthamiltonnz/kodi-jellyfin-sync"}' \
+     http://supervisor/store/repositories
+```
+
+The app then shows up as `<repo-id>_kodi_jellyfin_sync` (Supervisor hashes the
+repository URL), with *Update* buttons when a new version is pushed.
+
+### Install as a local app (no repository)
 
 ```bash
 ./scripts/prepare_ha_addon.sh                 # copy src/ into the app folder
@@ -282,6 +307,13 @@ separate process is the only place it can live. See
 ha apps install local_kodi_jellyfin_sync      # `ha apps` == `ha addons` (2026.x naming)
 ha apps start local_kodi_jellyfin_sync
 ```
+
+`scripts/check_ha_addon_sync.sh` (run in CI) fails if the committed copy in
+`ha_addon/kodi_jellyfin_sync/src` drifts from `src/`.
+
+> The example config is called `config.yaml.example`, not `config.example.yaml`:
+> Supervisor's repository scanner globs `**/config.*` and would otherwise try to
+> parse the example as an app manifest and warn about it.
 
 Notes from a real Supervisor 2026.12 deployment:
 

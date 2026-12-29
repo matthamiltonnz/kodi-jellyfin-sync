@@ -30,6 +30,27 @@ restarts (the `/data` volume is persistent per add-on).
 
 ## Install
 
+### As an app repository (recommended)
+
+The repository root carries `repository.yaml`, so Home Assistant can track it
+directly and offer updates:
+
+*Settings ▸ Apps ▸ Repositories ▸ ⋮ ▸ Repositories ▸ Add* →
+`https://github.com/matthamiltonnz/kodi-jellyfin-sync`
+
+or on the CLI:
+
+```sh
+TOKEN=$(cat /run/s6/container_environment/HASSIO_TOKEN)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"repository": "https://github.com/matthamiltonnz/kodi-jellyfin-sync"}' \
+  http://supervisor/store/repositories
+```
+
+Install *Kodi Jellyfin Sync* from the store (`ha apps install <repo-id>_kodi_jellyfin_sync`).
+
+### As a local app
+
 ```bash
 # from the repo root
 ./scripts/prepare_ha_addon.sh                 # copies src/ + requirements.txt into the app folder
