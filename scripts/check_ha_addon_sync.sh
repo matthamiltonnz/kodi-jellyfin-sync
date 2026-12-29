@@ -8,6 +8,16 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 addon_dir="$repo_root/ha_addon/kodi_jellyfin_sync"
 status=0
 
+if [ ! -d "$addon_dir/src" ]; then
+    echo "missing directory: ha_addon/kodi_jellyfin_sync/src (run scripts/prepare_ha_addon.sh)"
+    status=1
+fi
+
+if [ "$(ls "$addon_dir"/src/*.py 2>/dev/null | wc -l | tr -d ' ')" -eq 0 ]; then
+    echo "no python modules in ha_addon/kodi_jellyfin_sync/src (run scripts/prepare_ha_addon.sh)"
+    status=1
+fi
+
 for file in "$repo_root"/src/*.py; do
     name="$(basename "$file")"
     if ! cmp -s "$file" "$addon_dir/src/$name"; then
@@ -32,6 +42,13 @@ fi
 # The app manifest and the packaged copy must actually be tracked by git -
 # a bare "config.yaml" line in .gitignore silently swallowed the manifest once.
 if [ -d "$repo_root/.git" ] && command -v git >/dev/null 2>&1; then
+    # cloud-sync conflict copies ("src 2", "file 2.yaml") must never be committed
+    if git -C "$repo_root" ls-files | grep -Eq ' 2(/|$)'; then
+        echo "conflict copies found in git (e.g. 'src 2'):"
+        git -C "$repo_root" ls-files | grep -E ' 2(/|$)' | head -5 | sed 's/^/    /'
+        status=1
+    fi
+
     for path in \
         "ha_addon/kodi_jellyfin_sync/config.yaml" \
         "ha_addon/kodi_jellyfin_sync/Dockerfile" \
