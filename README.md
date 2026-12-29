@@ -1,0 +1,310 @@
+# Kodi ↔ Jellyfin watch-state & progress sync
+
+A small, dependency-light **polling daemon** that keeps Kodi (OSMC Vero V scraping
+local NFS shares) and a Jellyfin server in sync **without** the *Jellyfin for Kodi*
+database sync add-on. Kodi and Jellyfin each keep their own library and their own
+playback path; only the **watched flag, last-played timestamp and resume position**
+are synchronised, in both directions.
+
+* **Architecture (Option A):** an external daemon (Docker container or cron job)
+  that polls both libraries every `poll_interval_sec` seconds. Nothing is installed
+  on the Vero V, so OSMC/Kodi upgrades cannot break it, it keeps working while the
+  box sits on the home screen, and every decision is visible in the container log.
+* **Matching:** strictly by external metadata provider IDs (**TMDB**, **TVDB**,
+  **IMDb**) plus season/episode numbers — **never** by file path, because Kodi plays
+  `nfs://…` URLs while Jellyfin indexes the same files as `/mnt/…` paths.
+* **Idempotent & safe:** a 3-way diff against a tiny SQLite baseline
+  (`sync_state.db`) means an intentional "mark unwatched" in either library is
+  obeyed instead of being undone, and anything currently playing is never touched.
+
+```text
+kodi-jellyfin-sync/
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt        # requests, PyYAML
+├── config.example.yaml     # copy to config.yaml and edit
+├── README.md
+├── src/
+│   ├── main.py             # entrypoint, polling loop, graceful shutdown, dry-run
+│   ├── config.py           # YAML + env config loading/validation
+│   ├── kodi_client.py      # Kodi JSON-RPC wrapper + payload conversion
+│   ├── jellyfin_client.py  # Jellyfin REST wrapper + payload conversion
+│   ├── matcher.py          # provider-ID normalisation and pairing
+│   ├── state_store.py      # SQLite baseline store + 3-way diff engine
+│   ├── models.py           # shared dataclasses
+│   └── timeutil.py         # timezone-aware timestamp / ticks helpers
+└── tests/                  # stdlib unittest suite (no external test deps)
+```
+
+## 1. Prerequisites
+
+### Kodi (OSMC Vero V)
+1. `Settings ▸ Services ▸ Control`
+   * **Allow remote control via HTTP**: on
+   * **Port**: `8080`
+   * **Username / Password**: optional — if set, use the same values for
+     `kodi_user` / `kodi_password` (the client uses HTTP Basic auth).
+2. Confirm it answers: `curl -s -X POST http://<VERO_IP>:8080/jsonrpc \
+   -H 'Content-Type: application/json' \
+   -d '{"jsonrpc":"2.0","method":"VideoLibrary.GetMovies","params":{"properties":["title","playcount","uniqueid"]},"id":1}'`
+3. Make sure the Vero V timezone matches `timezone` / `TZ` / `SYNC_TIMEZONE`
+   (`Pacific/Auckland` in the examples) — Kodi reports `lastplayed` as **local
+   device time** without an offset.
+
+### Jellyfin
+1. Dashboard ▸ **API Keys** ▸ create a key (any name). That key is
+   `jellyfin_api_key`.
+2. `jellyfin_user` is the **username** of the account whose watch state you want
+   synced (the service looks up the user GUID itself via `GET /Users`).
+3. Supported servers: Jellyfin 10.8 – 10.11. The client calls the documented
+   legacy routes (`/Users/{userId}/PlayedItems/{itemId}`,
+   `/Users/{userId}/Items/{itemId}/UserData`) and automatically retries the newer
+   10.9+ routes (`/UserPlayedItems/{itemId}`, `/UserItems/{itemId}/UserData`) on
+   HTTP 404.
+
+## 2. Quick start (Docker Compose)
+
+```bash
+cd kodi-jellyfin-sync
+cp config.example.yaml config.yaml     # optional if you set the env vars in compose
+# edit config.yaml and/or docker-compose.yml (KODI_URL, JELLYFIN_URL, keys, timezone)
+
+docker compose up -d --build
+docker compose logs -f                # DRY_RUN=true first (see §4)
+```
+
+Once the dry-run output looks right, set `DRY_RUN: "false"` in
+`docker-compose.yml` (or `dry_run: false` in `config.yaml`) and
+`docker compose up -d` again.
+
+State is kept in the `sync-state` volume (`/data/sync_state.db`). Deleting that
+file simply re-baselines from the next cycle.
+
+## 3. Configuration reference
+
+| YAML key | Env var | Default | Meaning |
+| --- | --- | --- | --- |
+| `kodi_url` | `KODI_URL` | — (required) | `http://<vero-ip>:8080` (the client appends `/jsonrpc`) |
+| `kodi_user` | `KODI_USER` | none | HTTP Basic auth user for Kodi JSON-RPC |
+| `kodi_password` | `KODI_PASS` | none | HTTP Basic auth password |
+| `jellyfin_url` | `JELLYFIN_URL` | — (required) | `http://<jellyfin-ip>:8096` |
+| `jellyfin_api_key` | `JELLYFIN_API_KEY` | — (required) | Jellyfin API key |
+| `jellyfin_user` | `JELLYFIN_USER` | — (required) | Jellyfin username whose watch state is synced |
+| `poll_interval_sec` | `POLL_INTERVAL_SEC` | `60` | Seconds between sync cycles |
+| `http_timeout_sec` | `HTTP_TIMEOUT_SEC` | `20` | Per-request timeout (Kodi asleep ⇒ cycle skipped) |
+| `resume_threshold_sec` | `RESUME_THRESHOLD_SEC` | `15` | Ignore resume differences below this (anti ping-pong) |
+| `state_db_path` | `STATE_DB_PATH` | `sync_state.db` | SQLite baseline path (`/data/sync_state.db` in Docker) |
+| `timezone` | `SYNC_TIMEZONE` (falls back to `TZ`) | `UTC` | Timezone of the Kodi device, used to interpret `lastplayed` |
+| `dry_run` | `DRY_RUN` | `false` | Log intended mutations, write nothing |
+| `first_sync_tie_break` | `FIRST_SYNC_TIE_BREAK` | `jellyfin` | Winner when there is no baseline and no timestamps (`kodi`/`jellyfin`) |
+| `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping |
+| `log_level` | `LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
+| `libraries` | — (YAML only) | empty | Jellyfin-library ↔ Kodi-source mapping, see §5 |
+
+Precedence: **YAML file → environment → CLI flags**.
+
+### CLI flags
+
+```bash
+python -m src.main --config config.yaml            # continuous polling
+python -m src.main --config config.yaml --once     # one cycle, then exit (cron friendly)
+python -m src.main --config config.yaml --dry-run  # no writes, verbose intent logging
+python -m src.main --log-level DEBUG               # env-only config, verbose
+```
+
+`--config` is optional: without it the service reads `$SYNC_CONFIG` or
+`./config.yaml` if present, otherwise it is configured purely from environment
+variables (the container default is `--config /config/config.yaml`).
+
+## 4. Verify with a dry run first
+
+```bash
+docker compose run --rm -e DRY_RUN=true kodi-jellyfin-sync --once --dry-run --log-level DEBUG
+```
+
+The dry run never calls `SetMovieDetails`/`SetEpisodeDetails`, `PlayedItems` or
+`UserData`, and never writes to `sync_state.db`. Look for:
+
+* `library mapping 'Movies': kodi_items=812 jellyfin_items=815 matched=809`
+  lines (see §5) — this proves the two libraries line up before anything is
+  mutated.
+* `cycle complete: matched=… unmatched_kodi=… unmatched_jellyfin=…` — large
+  unmatched counts usually mean one side is missing provider IDs (see §6).
+* `[dry-run] would update jellyfin: The Matrix watched=True position=0s …`
+  lines — the exact mutations that would be performed.
+
+Drop `--dry-run` (or set `DRY_RUN=false`) once those look right.
+
+## 5. Library mapping (Jellyfin libraries ↔ Kodi sources)
+
+Kodi and Jellyfin each have their own library, and they reach the media by
+different routes: Jellyfin indexes e.g. `/mnt/media/movies` (a folder mapped to a
+Home Assistant/Jellyfin media folder), while Kodi plays the same folder over NFS
+(`nfs://nas/movies`). Because matching is done on provider IDs, the mapping is
+**not required for correctness** — it exists for two reasons:
+
+1. **Diagnostics.** On the first successful cycle the service logs, per mapping,
+
+   ```text
+   library mapping 'Movies': kodi_items=812 jellyfin_items=815 matched=809
+   ```
+
+   plus a `WARNING` if either side yields 0 items (a typo in a path prefix, or an
+   unmapped library). This is how you confirm the mapping is right.
+2. **Optional hard filter.** With `enforce_library_mapping: true`, items whose
+   Kodi `file` does not start with one of the `kodi_source` prefixes **or** whose
+   Jellyfin `Path` does not start with one of the `jellyfin_path` prefixes are
+   skipped (counted as `skipped_unmapped`). Handy if one Jellyfin library holds
+   media that is not in Kodi at all and you want the report to stay clean.
+
+```yaml
+libraries:
+  - jellyfin_library: Movies
+    jellyfin_path: /mnt/media/movies                          # prefix of Jellyfin Item.Path
+    kodi_source: nfs://nas/movies                             # prefix of Kodi file
+  - jellyfin_library: TV Shows
+    jellyfin_path: /mnt/media/tv
+    kodi_source: nfs://nas/tv
+```
+
+Both prefixes are plain string prefixes and are matched case-sensitively.
+
+## 6. Matching rules
+
+Each item gets an ordered list of candidate keys built from the provider IDs both
+libraries report (`ProviderIds` in Jellyfin, `uniqueid` in Kodi), with IDs
+normalised (trimmed, `tt…` lower-cased, numeric IDs stripped of leading zeros):
+
+| Media | Key priority |
+| --- | --- |
+| Movie | `tmdb:movie:{id}` → `imdb:movie:{id}` |
+| Episode | `tvdb:episode:{id}` → `tmdb:episode:{id}` → `tmdb:show:{id}:S01E02` → `tvdb:show:{id}:S01E02` → `imdb:show:{id}:S01E02` |
+
+* The first key that resolves to exactly one Jellyfin item wins. If a key maps to
+  several Jellyfin items (duplicate library entries) it is treated as ambiguous
+  and the next key is tried; nothing is guessed.
+* Episodes frequently have no episode-level IDs on one side, so the composite
+  `show + season + episode` keys are what usually does the work. Kodi show IDs
+  come from `VideoLibrary.GetTVShows`, Jellyfin show IDs from the `Series` items.
+* Unmatched items are only counted (`unmatched_kodi`, `unmatched_jellyfin`) and
+  logged at `DEBUG` (first few titles); run with `--log-level DEBUG` to see why
+  something did not pair.
+
+## 7. Sync & conflict resolution
+
+For every matched pair, each cycle compares **Kodi**, **Jellyfin** and the
+**baseline** recorded in `sync_state.db`:
+
+1. **Active playback is skipped.** Kodi `Player.GetActivePlayers`/`Player.GetItem`
+   and Jellyfin `GET /Sessions` are consulted first; anything playing right now is
+   left alone so live progress is never overwritten.
+2. **Only Kodi changed** since the last sync → Kodi's watched flag, last-played
+   time and resume position are pushed to Jellyfin
+   (`POST /Users/{userId}/PlayedItems/{itemId}?datePlayed=…` then
+   `POST …/Items/{itemId}/UserData`).
+3. **Only Jellyfin changed** → Jellyfin's state is pushed to Kodi with
+   `VideoLibrary.SetMovieDetails` / `VideoLibrary.SetEpisodeDetails`
+   (`playcount`, `lastplayed` in local time, `resume {position,total}`).
+4. **Both changed (conflict)** → the newest timestamp wins; Kodi's `lastplayed`
+   (local time, converted with `timezone`) is compared against Jellyfin's UTC
+   `LastPlayedDate`. Without any timestamp the side that is *watched* is kept, and
+   a true tie goes to `first_sync_tie_break` (default `jellyfin`).
+5. **Progress noise is ignored.** Resume differences ≤ `resume_threshold_sec`
+   (default 15 s) never trigger a write, so float/tick rounding cannot ping-pong.
+6. **Finished items keep no resume point.** Whenever the target state is
+   "watched", the resume position is explicitly written as `0` on both sides so
+   nothing lingers in *Continue Watching*.
+7. **Baseline is updated only after a successful write**, so a network failure is
+   retried on the next cycle instead of being silently lost.
+
+The baseline is keyed by the canonical key; if a key changes (e.g. Kodi gains a
+TMDB ID and the match moves from `imdb:movie:…` to `tmdb:movie:…`) the record is
+migrated to the new key automatically.
+
+## 8. Resilience
+
+* **Vero V asleep / powered off:** a connection error or timeout is logged once at
+  `INFO` (`Kodi unreachable (…) - skipping cycle until it is back`) and the cycle
+  ends immediately. The state database is untouched and the poll loop continues.
+* **Jellyfin down / wrong API key:** logged and the cycle is skipped; nothing is
+  written to Kodi.
+* **`SIGINT`/`SIGTERM`:** the loop stops between cycles and closes SQLite cleanly
+  (WAL mode, so the file survives a hard kill too).
+* **Unexpected exceptions** inside a cycle are logged with a traceback and the
+  daemon keeps running.
+* **Jellyfin API drift:** legacy 10.8 routes are tried first and the newer 10.9+
+  routes are used automatically on HTTP 404.
+
+## 9. Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `Kodi unreachable (…HTTP 401)` | `kodi_user`/`kodi_password` set in Kodi but not in the config |
+| `Kodi returned an error (VideoLibrary.GetMovies failed: … Method not found)` | Kodi web server disabled in `Settings ▸ Services ▸ Control` |
+| `Jellyfin user 'matt' not found (available users: …)` | `jellyfin_user` must be the account *name*, not its GUID |
+| `unmatched_kodi` is large | Items have no TMDB/IMDb/TVDB IDs on one side — refresh metadata in Jellyfin, or rescrape in Kodi |
+| Times off by 1 or 13 hours | `timezone` / `SYNC_TIMEZONE` does not match the Vero V's timezone |
+| Everything looks "unwatched" after a first run | First sync has no baseline yet; set `dry_run: true`, inspect, then let it run |
+
+## 10. Development
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+
+python -m unittest discover -s tests -t . -v            # stdlib unittest only
+python -m src.main --once --dry-run --log-level DEBUG   # against your real servers
+```
+
+The test suite covers provider-ID normalisation, matching/ambiguity handling, the
+3-way diff engine (conflicts, thresholds, unwatch propagation, watched-state
+cleanup), SQLite baseline recording/migration, payload conversion for both APIs,
+and full HTTP sync cycles against a local mock Kodi/Jellyfin server.
+
+## 11. Home Assistant app (add-on)
+
+When Jellyfin runs as a Home Assistant add-on, the sync service can run on the
+same box as a HA app (formerly "add-on"), managed by Supervisor:
+
+* starts on boot and restarts on failure (`boot: auto`, `restart: unless-stopped`),
+* configuration through the app's **Options** form instead of a YAML file
+  (Supervisor writes `/data/options.json`, which `src/config.py` reads),
+* state kept in the app's persistent `/data/sync_state.db`,
+* logs in *Settings ▸ Apps ▸ Kodi Jellyfin Sync ▸ Log*.
+
+It is *not* a Jellyfin plugin or a Kodi add-on: the sync needs both APIs, so a
+separate process is the only place it can live. See
+`ha_addon/kodi_jellyfin_sync/README.md` for the packaging and install commands:
+
+```bash
+./scripts/prepare_ha_addon.sh                 # copy src/ into the app folder
+# then on Home Assistant OS: copy ha_addon/kodi_jellyfin_sync to /addons/, and
+ha apps install local_kodi_jellyfin_sync      # `ha apps` == `ha addons` (2026.x naming)
+ha apps start local_kodi_jellyfin_sync
+```
+
+Notes from a real Supervisor 2026.12 deployment:
+
+* local apps live in `/addons/<slug>/` on the host (i.e. `/addons` inside the SSH
+  app) and are exposed as `local_<slug>`; `config.yaml` must sit in that folder,
+  the folder name must equal the `slug`, and the files should be owned by root.
+* `build.yaml` / `BUILD_FROM` is deprecated: the `Dockerfile` declares
+  `FROM python:3.12-slim` itself.
+* Supervisor caches the app's parsed config, so after editing `config.yaml` run
+  `ha apps reload` and reinstall (or restart Supervisor) before the new
+  options/schema take effect.
+* the `libraries` / `enforce_library_mapping` options are **not** exposed in the
+  app's option form (nested optional schema), so library-mapping diagnostics are
+  only available when running from YAML (Docker Compose / bare metal). Matching
+  itself is provider-ID based and works without them.
+* Jellyfin API generations: 10.8 (legacy `/Users/{userId}/...` routes) and
+  10.9+/12.x (`/Items?userId=`, `/UserItems/{id}/UserData`,
+  `/UserPlayedItems/{id}`); the client probes once and then sticks to the style
+  the server speaks. On Jellyfin 12.x `GET /Sessions` requires user
+  authentication, so with an API key the active-playback guard relies on Kodi
+  (`Player.GetActivePlayers`) only.
+
+
+
+
+

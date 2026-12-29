@@ -1,0 +1,36 @@
+services:
+  kodi-jellyfin-sync:
+    build: .
+    container_name: kodi-jellyfin-sync
+    restart: unless-stopped
+    environment:
+      # Kodi reports lastplayed in local device time - keep this aligned with
+      # the timezone configured on the Vero V.
+      TZ: Pacific/Auckland
+      SYNC_TIMEZONE: Pacific/Auckland
+
+      # Kodi JSON-RPC (Settings > Services > Control > Allow remote control via HTTP)
+      KODI_URL: http://192.168.1.50:8080
+      KODI_USER: kodi
+      KODI_PASS: change-me
+
+      # Jellyfin
+      JELLYFIN_URL: http://192.168.1.10:8096
+      JELLYFIN_API_KEY: your-jellyfin-api-key
+      JELLYFIN_USER: matt
+
+      POLL_INTERVAL_SEC: "60"
+      RESUME_THRESHOLD_SEC: "15"
+      HTTP_TIMEOUT_SEC: "20"
+      STATE_DB_PATH: /data/sync_state.db
+      # Flip to "false" once the dry-run report looks right.
+      DRY_RUN: "true"
+      LOG_LEVEL: INFO
+    volumes:
+      # config.yaml is optional while the values above are set; when present it
+      # is overridden by any environment variable defined here.
+      - ./config.yaml:/config/config.yaml:ro
+      - sync-state:/data
+
+volumes:
+  sync-state:

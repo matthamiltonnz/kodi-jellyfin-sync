@@ -1,0 +1,38 @@
+# Kodi <-> Jellyfin watch-state & progress sync
+# Copy to config.yaml and fill in. Every key can also be supplied through the
+# matching environment variable (env wins over the file, CLI wins over env).
+
+# --- Kodi (OSMC Vero V) JSON-RPC endpoint -----------------------------------
+# Settings > Services > Control > "Allow remote control via HTTP"
+kodi_url: http://192.168.1.50:8080        # env: KODI_URL
+kodi_user: kodi                          # env: KODI_USER    (optional)
+kodi_password: change-me                 # env: KODI_PASS    (optional)
+
+# --- Jellyfin ---------------------------------------------------------------
+jellyfin_url: http://192.168.1.10:8096   # env: JELLYFIN_URL
+jellyfin_api_key: your-jellyfin-api-key  # env: JELLYFIN_API_KEY
+jellyfin_user: matt                      # env: JELLYFIN_USER (name, not the GUID)
+
+# --- Behaviour --------------------------------------------------------------
+poll_interval_sec: 60                    # env: POLL_INTERVAL_SEC
+http_timeout_sec: 20                     # env: HTTP_TIMEOUT_SEC
+resume_threshold_sec: 15                 # env: RESUME_THRESHOLD_SEC (ignore smaller progress diffs)
+state_db_path: /data/sync_state.db       # env: STATE_DB_PATH
+timezone: Pacific/Auckland               # env: SYNC_TIMEZONE (falls back to TZ)
+dry_run: false                            # env: DRY_RUN
+first_sync_tie_break: jellyfin           # env: FIRST_SYNC_TIE_BREAK (kodi|jellyfin)
+enforce_library_mapping: false           # env: ENFORCE_LIBRARY_MAPPING
+log_level: INFO                          # env: LOG_LEVEL
+
+# --- Library mapping (diagnostics / optional filtering) -------------------
+# Jellyfin indexes the files from its own mounts, Kodi plays the same folders
+# over NFS.  Matching is done on TMDB/TVDB/IMDb IDs, never on paths - this
+# section only lets the service report per-library match counts and, when
+# enforce_library_mapping is true, refuse to sync items outside these folders.
+libraries:
+  - jellyfin_library: Movies
+    jellyfin_path: /mnt/media/movies     # path prefix as Jellyfin sees it (Item.Path)
+    kodi_source: nfs://192.168.1.20/mnt/volume1/media/movies   # prefix as Kodi sees it (file)
+  - jellyfin_library: TV Shows
+    jellyfin_path: /mnt/media/tv
+    kodi_source: nfs://192.168.1.20/mnt/volume1/media/tv
