@@ -25,6 +25,7 @@ from .kodi_client import KodiClient, KodiError, KodiUnavailable
 from .kodi_client import episode_from_raw as kodi_episode_from_raw
 from .kodi_client import movie_from_raw as kodi_movie_from_raw
 from .kodi_client import series_provider_map as kodi_series_provider_map
+from .library_map import discover_mappings, format_mappings_yaml
 from .matcher import (
     as_optional_int,
     build_pairs,
@@ -34,7 +35,15 @@ from .matcher import (
     normalize_provider_ids,
     relative_to,
 )
-from .models import JELLYFIN, KODI, MEDIA_MOVIE, Decision, MatchPair, MediaItem
+from .models import (
+    JELLYFIN,
+    KODI,
+    MEDIA_MOVIE,
+    Decision,
+    LibraryMapping,
+    MatchPair,
+    MediaItem,
+)
 from .music import MusicSyncer
 from .state_store import StateStore, decide
 from .timeutil import format_jellyfin_datetime, format_kodi_datetime, seconds_to_ticks
@@ -100,6 +109,8 @@ class SyncService:
         self.store = store if store is not None else StateStore(config.state_db_path)
         self._jellyfin_user_id: str | None = None
         self._library_mapping_logged = False
+        self.libraries: tuple[LibraryMapping, ...] = config.libraries
+        self._libraries_resolved = bool(config.libraries)
         self.music: MusicSyncer | None = (
             MusicSyncer(config, self.kodi, self.jellyfin) if config.sync_music else None
         )
@@ -146,6 +157,63 @@ class SyncService:
         stats.music_failures = music_stats.failures
 
     # ------------------------------------------------------------------ cycle
+    def _resolve_libraries(self) -> None:
+        """Ask both libraries what they have and derive the mappings from it.
+
+        Runs once, and only when no ``libraries`` were configured: the pair of
+        listings is turned into a ready-to-paste block that is logged, and with
+        ``auto_library_mapping`` it is adopted for this run as well.
+        """
+        if self._libraries_resolved:
+            return
+        self._libraries_resolved = True
+        try:
+            folders = self.jellyfin.get_library_folders()
+            sources = self.kodi.get_sources("video")
+        except (KodiError, KodiUnavailable, JellyfinError, JellyfinUnavailable) as exc:
+            LOGGER.warning("library discovery skipped: %s", exc)
+            return
+
+        discovered, notes = discover_mappings(folders, sources)
+        for note in notes:
+            LOGGER.info("library discovery: %s", note)
+
+        if discovered and self.libraries:
+            # Mappings already configured: only report ones that are missing.
+            known = {(item.jellyfin_path, item.kodi_source) for item in self.libraries}
+            missing = [
+                item for item in discovered if (item.jellyfin_path, item.kodi_source) not in known
+            ]
+            if missing:
+                LOGGER.info(
+                    "library discovery: %d live library mapping(s) are not configured:\n%s",
+                    len(missing),
+                    format_mappings_yaml(missing),
+                )
+            return
+
+        if not discovered:
+            LOGGER.info(
+                "library discovery: no mapping could be derived "
+                "(kodi_sources=%d, jellyfin_libraries=%d)",
+                len(sources),
+                len(folders),
+            )
+            return
+        if self.config.auto_library_mapping:
+            self.libraries = tuple(discovered)
+            LOGGER.info(
+                "auto library mapping: adopting %d discovered mapping(s):\n%s",
+                len(discovered),
+                format_mappings_yaml(discovered),
+            )
+            return
+        LOGGER.info(
+            "library discovery: suggested libraries block (paste it into the "
+            "libraries option, or set auto_library_mapping: true):\n%s",
+            format_mappings_yaml(discovered),
+        )
+
     def _maybe_run_kodi_maintenance(self) -> None:
         """Clean and/or rescan the Kodi video library once per option change.
 
@@ -236,7 +304,7 @@ class SyncService:
         paired = {pair.jellyfin.item_id for pair in pairs}
         missing = [item for item in jellyfin_items if item.item_id not in paired]
         sources: list[str] = []
-        for mapping in self.config.libraries:
+        for mapping in self.libraries:
             if mapping.kodi_source in sources:
                 continue
             if any(relative_to(item.path, mapping.jellyfin_path) for item in missing):
@@ -268,6 +336,7 @@ class SyncService:
         stats = CycleStats()
 
         self._maybe_run_kodi_maintenance()
+        self._resolve_libraries()
 
         try:
             raw_kodi_movies = self.kodi.get_movies()
@@ -315,7 +384,7 @@ class SyncService:
             kodi_items,
             jellyfin_items,
             logger=LOGGER,
-            mappings=self.config.libraries,
+            mappings=self.libraries,
             filename_fallback=self.config.filename_fallback,
             duplicate_copies=self.config.duplicate_copies,
         )
@@ -332,7 +401,7 @@ class SyncService:
             active_kodi_raw, kodi_series
         )
 
-        if self.config.libraries and not self._library_mapping_logged:
+        if self.libraries and not self._library_mapping_logged:
             self._log_library_mapping(kodi_items, jellyfin_items, pairs)
             self._library_mapping_logged = True
 
@@ -352,8 +421,8 @@ class SyncService:
 
         LOGGER.info(
             "cycle complete: matched=%d (by_filename=%d dupes=%d) pushed_to_kodi=%d "
-            "pushed_to_jellyfin=%d conflicts=%d active_skipped=%d unchanged=%d "
-            "failures=%d unmatched_kodi=%d unmatched_jellyfin=%d",
+            "pushed_to_jellyfin=%d conflicts=%d active_skipped=%d unmapped_skipped=%d "
+            "unchanged=%d failures=%d unmatched_kodi=%d unmatched_jellyfin=%d",
             stats.matched,
             stats.matched_by_filename,
             stats.matched_duplicates,
@@ -361,6 +430,7 @@ class SyncService:
             stats.pushed_to_jellyfin,
             stats.conflicts,
             stats.skipped_active,
+            stats.skipped_unmapped,
             stats.unchanged,
             stats.failures,
             stats.unmatched_kodi,
@@ -529,11 +599,11 @@ class SyncService:
     def _within_library_mapping(self, pair: MatchPair) -> bool:
         kodi_matched = any(
             mapping.kodi_source and pair.kodi.path.startswith(mapping.kodi_source)
-            for mapping in self.config.libraries
+            for mapping in self.libraries
         )
         jellyfin_matched = any(
             mapping.jellyfin_path and pair.jellyfin.path.startswith(mapping.jellyfin_path)
-            for mapping in self.config.libraries
+            for mapping in self.libraries
         )
         return kodi_matched and jellyfin_matched
 
@@ -543,7 +613,7 @@ class SyncService:
         jellyfin_items: Sequence[MediaItem],
         pairs: Sequence[MatchPair],
     ) -> None:
-        for mapping in self.config.libraries:
+        for mapping in self.libraries:
             kodi_count = sum(
                 1
                 for item in kodi_items
@@ -606,7 +676,7 @@ class SyncService:
             if item.path
             and not any(
                 relative_to(item.path, mapping.jellyfin_path)
-                for mapping in self.config.libraries
+                for mapping in self.libraries
                 if mapping.jellyfin_path
             )
         ]
@@ -623,7 +693,7 @@ class SyncService:
             if item.path
             and not any(
                 relative_to(item.path, mapping.kodi_source)
-                for mapping in self.config.libraries
+                for mapping in self.libraries
                 if mapping.kodi_source
             )
         ]

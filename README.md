@@ -105,7 +105,8 @@ file simply re-baselines from the next cycle.
 | `timezone` | `SYNC_TIMEZONE` (falls back to `TZ`) | `UTC` | Timezone of the Kodi device, used to interpret `lastplayed` |
 | `dry_run` | `DRY_RUN` | `false` | Log intended mutations, write nothing |
 | `first_sync_tie_break` | `FIRST_SYNC_TIE_BREAK` | `jellyfin` | Winner when there is no baseline and no timestamps (`kodi`/`jellyfin`) |
-| `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping |
+| `enforce_library_mapping` | `ENFORCE_LIBRARY_MAPPING` | `false` | Skip items that fall outside the `libraries` mapping (see [Enforcing the mapping](#enforcing-the-mapping)) |
+| `auto_library_mapping` | `AUTO_LIBRARY_MAPPING` | `false` | Derive the `libraries` list from the live Jellyfin libraries and Kodi sources (see [Letting the service fill the list in](#letting-the-service-fill-the-list-in)) |
 | `filename_fallback` | `FILENAME_FALLBACK` | `true` | Pair leftovers with no provider IDs by relative path / file name inside a mapped folder |
 | `duplicate_copies` | `DUPLICATE_COPIES` | `true` | Extra Kodi copies of an already matched title share the Jellyfin item |
 | `sync_music` | `SYNC_MUSIC` | `false` | Also sync played/unplayed state for songs (see [Music libraries](#12-music-libraries)) |
@@ -207,6 +208,59 @@ libraries:
 ```
 
 Both prefixes are plain string prefixes and are matched case-sensitively.
+
+### Letting the service fill the list in
+
+You never have to type those paths. On its first cycle the service asks both
+sides what they have — Jellyfin `GET /Library/VirtualFolders` (library name and
+locations) and Kodi `Files.GetSources` (`media: video`) — and pairs every
+Jellyfin location with the Kodi source that ends in the same folders, ignoring
+the scheme, host and mount point that differ. When no `libraries` are configured
+the result is logged as a ready-to-paste block:
+
+```text
+library discovery: suggested libraries block (paste it into the libraries
+option, or set auto_library_mapping: true):
+libraries:
+  - jellyfin_library: Movies
+    jellyfin_path: /media/QNAP/Downloaded 3D Movies
+    kodi_source: 'nfs://192.168.234.10/Multimedia/Videos/Downloaded 3D Movies/'
+```
+
+Pairs it will not guess are reported instead of being picked at random:
+
+* `library discovery: no Kodi source ends with the same folders as
+  '/media/QNAP/Music' (library Music)` — nothing on the Kodi side matches.
+* `library discovery: '/media/A/Movies' matches 2 Kodi sources equally well
+  (…) - not mapped` — two sources end in the same folders, so choosing one
+  would be a coin flip.
+* `library discovery: '…' -> '…' dropped: one of the two is already mapped` —
+  the Kodi source was already claimed by a stronger match.
+
+With **`auto_library_mapping: true`** (env: `AUTO_LIBRARY_MAPPING`) the
+discovered mappings are adopted for the run instead of only being logged, so a
+first sync needs no `libraries` at all. Configured mappings always win: if
+`libraries` is not empty, discovery only reports live libraries that are still
+missing from it. The Home Assistant app cannot offer a dropdown of your
+libraries — Supervisor schemas are static — so this automatic discovery is the
+substitute for picking them from a list.
+
+### Enforcing the mapping
+
+With `enforce_library_mapping: true`, a matched pair is only synced when
+
+* the Kodi `file` starts with the `kodi_source` of **some** mapping, **and**
+* the Jellyfin `Path` starts with the `jellyfin_path` of **some** mapping.
+
+Note that the two prefixes are looked up independently — a pair does not have to
+belong to the *same* mapping entry — and that the check happens before any
+decision is made: nothing is written to either side, the baseline is left
+untouched, and the pair is counted in the cycle log as `unmapped_skipped=…`
+(`skipped_unmapped` in code). Matching, `filename_fallback`, the mirror action
+and clean/scan are unaffected, so unmatched and unpaired items still show up in
+the `unmatched_kodi` / `unmatched_jellyfin` counts. Enabling it with an empty
+`libraries` list and `auto_library_mapping` off is rejected at startup — it would
+otherwise skip the whole library.
 
 ## 6. Matching rules
 

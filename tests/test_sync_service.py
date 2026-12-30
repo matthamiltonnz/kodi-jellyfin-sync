@@ -24,12 +24,15 @@ def make_config(**overrides) -> Config:
 
 
 class FakeKodi:
-    def __init__(self, movies=(), tvshows=(), episodes=(), active=(), error=None):
+    def __init__(
+        self, movies=(), tvshows=(), episodes=(), active=(), error=None, sources=()
+    ):
         self.movies = list(movies)
         self.tvshows = list(tvshows)
         self.episodes = list(episodes)
         self.active = list(active)
         self.error = error
+        self.sources = list(sources)
         self.writes: list[tuple] = []
 
     def _guard(self):
@@ -52,6 +55,14 @@ class FakeKodi:
         self._guard()
         return list(self.active)
 
+    def get_sources(self, media="video"):
+        self._guard()
+        return list(self.sources)
+
+    def get_songs(self):
+        self._guard()
+        return []
+
     def set_movie_details(self, movieid, *, playcount, lastplayed=None, resume=None):
         self.writes.append(("movie", movieid, playcount, lastplayed, resume))
 
@@ -60,10 +71,13 @@ class FakeKodi:
 
 
 class FakeJellyfin:
-    def __init__(self, movies=(), episodes=(), series=(), active=(), users=None):
+    def __init__(
+        self, movies=(), episodes=(), series=(), active=(), users=None, folders=()
+    ):
         self.movies = list(movies)
         self.episodes = list(episodes)
         self.series = list(series)
+        self.folders = list(folders)
         self.active = set(active)
         self.users = users or [{"Name": "matt", "Id": "user-1"}]
         self.writes: list[tuple] = []
@@ -85,6 +99,12 @@ class FakeJellyfin:
 
     def get_active_item_ids(self):
         return set(self.active)
+
+    def get_library_folders(self):
+        return list(self.folders)
+
+    def get_audio(self, user_id):
+        return []
 
     def mark_played(self, user_id, item_id, date_played=None):
         self.writes.append(("mark_played", item_id, date_played))

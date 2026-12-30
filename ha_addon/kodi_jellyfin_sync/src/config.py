@@ -51,6 +51,7 @@ class Config:
     dry_run: bool = False
     first_sync_tie_break: str = "jellyfin"
     enforce_library_mapping: bool = False
+    auto_library_mapping: bool = False
     libraries: tuple[LibraryMapping, ...] = ()
     filename_fallback: bool = True
     duplicate_copies: bool = True
@@ -84,6 +85,7 @@ _ENV_FIELDS: dict[str, str] = {
     "ENFORCE_LIBRARY_MAPPING": "enforce_library_mapping",
     "FILENAME_FALLBACK": "filename_fallback",
     "DUPLICATE_COPIES": "duplicate_copies",
+    "AUTO_LIBRARY_MAPPING": "auto_library_mapping",
     "SYNC_MUSIC": "sync_music",
     "KODI_MAINTENANCE": "kodi_maintenance",
     "KODI_LIBRARY_MAINTENANCE": "kodi_maintenance",
@@ -122,7 +124,14 @@ _REQUIRED_FIELDS = {
     "jellyfin_user": "JELLYFIN_USER",
 }
 _BOOL_FIELDS = frozenset(
-    {"dry_run", "enforce_library_mapping", "filename_fallback", "duplicate_copies", "sync_music"}
+    {
+        "dry_run",
+        "enforce_library_mapping",
+        "auto_library_mapping",
+        "filename_fallback",
+        "duplicate_copies",
+        "sync_music",
+    }
 )
 _INT_FIELDS = frozenset({"poll_interval_sec"})
 _FLOAT_FIELDS = frozenset({"http_timeout_sec", "resume_threshold_sec"})
@@ -269,6 +278,17 @@ def _build_config(values: Mapping[str, Any]) -> Config:
     if http_timeout <= 0:
         raise ConfigError("http_timeout_sec must be greater than zero")
 
+    libraries = tuple(values.get("libraries") or ())
+    if (
+        values.get("enforce_library_mapping")
+        and not libraries
+        and not values.get("auto_library_mapping")
+    ):
+        raise ConfigError(
+            "enforce_library_mapping needs at least one libraries entry "
+            "(or set auto_library_mapping: true to discover them)"
+        )
+
     return Config(
         kodi_url=str(values["kodi_url"]).rstrip("/"),
         jellyfin_url=str(values["jellyfin_url"]).rstrip("/"),
@@ -284,7 +304,8 @@ def _build_config(values: Mapping[str, Any]) -> Config:
         dry_run=bool(values.get("dry_run", False)),
         first_sync_tie_break=tie_break,
         enforce_library_mapping=bool(values.get("enforce_library_mapping", False)),
-        libraries=tuple(values.get("libraries") or ()),
+        auto_library_mapping=bool(values.get("auto_library_mapping", False)),
+        libraries=libraries,
         filename_fallback=bool(values.get("filename_fallback", True)),
         duplicate_copies=bool(values.get("duplicate_copies", True)),
         sync_music=bool(values.get("sync_music", False)),

@@ -143,6 +143,11 @@ class KodiClient:
         result = self._rpc("AudioLibrary.GetSongs", {"properties": SONG_PROPERTIES})
         return list(result.get("songs") or [])
 
+    def get_sources(self, media: str = "video") -> list[dict]:
+        """Kodi's configured sources for ``media`` (``video``, ``music``, ...)."""
+        result = self._rpc("Files.GetSources", {"media": media})
+        return list(result.get("sources") or [])
+
     def get_active_playback(self) -> list[dict]:
         """Return the raw Kodi items currently being played (empty when idle)."""
         try:

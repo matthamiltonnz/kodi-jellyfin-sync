@@ -22,6 +22,7 @@ timezone: Pacific/Auckland               # env: SYNC_TIMEZONE (falls back to TZ)
 dry_run: false                            # env: DRY_RUN
 first_sync_tie_break: jellyfin           # env: FIRST_SYNC_TIE_BREAK (kodi|jellyfin)
 enforce_library_mapping: false           # env: ENFORCE_LIBRARY_MAPPING
+auto_library_mapping: false              # env: AUTO_LIBRARY_MAPPING (derive the libraries list from the live Jellyfin libraries + Kodi sources)
 filename_fallback: true                  # env: FILENAME_FALLBACK (pair leftovers by file name, needs libraries)
 duplicate_copies: true                   # env: DUPLICATE_COPIES (extra Kodi copies share the matched Jellyfin item)
 sync_music: false                        # env: SYNC_MUSIC (also sync played/unplayed state for songs, matched on album artist + album + title)

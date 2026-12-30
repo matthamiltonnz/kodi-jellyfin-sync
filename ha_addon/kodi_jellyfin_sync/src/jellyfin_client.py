@@ -172,6 +172,11 @@ class JellyfinClient:
         """Every song in the user's music libraries (Jellyfin ``Audio`` items)."""
         return self._get_items(user_id, "Audio")
 
+    def get_library_folders(self) -> list[dict]:
+        """The server's library folders, with their names and on-disk locations."""
+        folders = self._request("GET", "/Library/VirtualFolders")
+        return list(folders or [])
+
     def get_active_item_ids(self) -> set[str]:
         """Item IDs Jellyfin reports as currently playing (best effort).
 
