@@ -309,20 +309,32 @@ normalised (trimmed, `tt…` lower-cased, numeric IDs stripped of leading zeros)
   logged at `DEBUG` (first few titles); run with `--log-level DEBUG` to see why
   something did not pair.
 * **Stale Kodi entries** (`kodi_maintenance`): Kodi indexes files by name, so a
-  renamed or moved file leaves the old entry behind until the library is
-  cleaned. Set the option to `clean`, `scan` or `clean_and_scan` (or run with
-  `--kodi-clean` / `--kodi-scan`): the service then calls Kodi's
-  `VideoLibrary.Clean` / `VideoLibrary.Scan` once, records the action in the
-  state database and carries on. Nothing is repeated on the next cycle; select
-  `none` and the action again to run it a second time.
+  renamed, moved or deleted file leaves the old entry behind until the library
+  is cleaned. Set the option to `clean`, `scan` or `clean_and_scan` (or run with
+  `--kodi-clean` / `--kodi-scan`): the service then asks Kodi to do it, records
+  the action in the state database and carries on. It is a one-shot action --
+  select `none` and the action again to run it a second time.
+
+  `VideoLibrary.Clean` / `VideoLibrary.Scan` only *queue* a built-in, so the
+  service polls Kodi's movie/episode totals until that queue has settled and
+  logs `settled: movies=.. episodes=..` with the before/after numbers. Kodi
+  silently drops a clean while it is already scanning (`CleanLibrary is not
+  possible while scanning or cleaning` in Kodi's log, "Can't clean up library
+  while running background tasks" in the GUI), so when nothing moved at all the
+  service logs a warning and **retries on the next cycle** -- up to three
+  attempts, after which it gives up and records the action as applied. A Kodi
+  that is still working through a long scan is waited for (up to 15 minutes per
+  step) instead of being hammered.
 * **Jellyfin drives the Kodi library** (`kodi_maintenance: mirror`, or
-  `--kodi-mirror`): after a cycle has worked out the diff, every mapped Kodi
-  source whose library is missing Jellyfin items is cleaned and rescanned
-  (`VideoLibrary.Clean`, then `VideoLibrary.Scan` for that source path), so Kodi
-  picks those files up under their current names. Nothing is deleted from Kodi:
-  entries whose file is still on disk stay, and any that Kodi cannot pair with a
-  Jellyfin item (e.g. one file covering two episodes) are left untouched.
-  Watched/resume state continues to sync in both directions after the rescan.
+  `--kodi-mirror`): a mapped Kodi source whose library is missing Jellyfin items
+  -- or a Kodi library holding stale or duplicated entries, which is what
+  deleted duplicate episode copies look like -- is cleaned and rescanned
+  (`VideoLibrary.Clean`, then `VideoLibrary.Scan` for that source path) so Kodi
+  picks files up under their current names and drops the ones that are gone.
+  Nothing is deleted from disk: entries whose file is still on disk stay, and any
+  that Kodi cannot pair with a Jellyfin item (e.g. one file covering two
+  episodes) are left untouched. Watched/resume state continues to sync in both
+  directions after the mirror has run.
 
 ## 7. Sync & conflict resolution
 

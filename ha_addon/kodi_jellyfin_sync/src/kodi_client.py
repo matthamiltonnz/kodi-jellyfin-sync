@@ -221,8 +221,13 @@ class KodiClient:
         """Ask Kodi to clean the video library (drop entries whose files are gone).
 
         Kodi indexes files by name, so a renamed or moved file leaves the old
-        entry behind until the library is cleaned.  ``VideoLibrary.Clean`` is
-        synchronous in Kodi: the call returns once the clean-up finished.
+        entry behind until the library is cleaned.
+
+        ``VideoLibrary.Clean`` only *queues* the built-in: the call returns as
+        soon as Kodi accepted it, and Kodi silently drops the request when a
+        scan is already running ("CleanLibrary is not possible while scanning
+        or cleaning").  Use :meth:`library_totals` to wait for the queue to
+        settle and confirm the clean actually happened.
         """
         result = self._rpc(
             "VideoLibrary.Clean", {"showdialogs": False}, timeout=timeout
@@ -232,12 +237,34 @@ class KodiClient:
     def scan_video_library(
         self, directory: str | None = None, *, timeout: float = 1800.0
     ) -> str:
-        """Ask Kodi to scan for new, renamed or moved video files."""
+        """Ask Kodi to scan for new, renamed or moved video files.
+
+        Like :meth:`clean_video_library` this only queues a built-in and returns
+        as soon as Kodi accepted it; a scan of a large NFS source keeps running
+        in the background for a long time.  :meth:`library_totals` shows when
+        the queue has settled.
+        """
         params: dict = {"showdialogs": False}
         if directory:
             params["directory"] = directory
         result = self._rpc("VideoLibrary.Scan", params, timeout=timeout)
         return str(result) if result else "OK"
+
+    def library_totals(self) -> tuple[int, int]:
+        """``(movies, episodes)`` in Kodi's video library, as cheaply as possible.
+
+        Only ``limits`` is requested (``end = 1``), so this costs almost
+        nothing and can be polled while Kodi works through a clean or a scan:
+        the numbers move as Kodi adds or drops entries.
+        """
+        movies = self._rpc("VideoLibrary.GetMovies", {"limits": {"start": 0, "end": 1}})
+        episodes = self._rpc(
+            "VideoLibrary.GetEpisodes", {"limits": {"start": 0, "end": 1}}
+        )
+        return (
+            int((movies.get("limits") or {}).get("total") or 0),
+            int((episodes.get("limits") or {}).get("total") or 0),
+        )
 
 
 # ---------------------------------------------------------------- conversions

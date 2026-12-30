@@ -13,8 +13,9 @@ import logging
 import signal
 import sys
 import threading
+import time
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .config import Config, ConfigError, load_config
 from .jellyfin_client import JellyfinClient, JellyfinError, JellyfinUnavailable
@@ -60,6 +61,44 @@ MAINTENANCE_MIRROR = "mirror"
 #: Remembers which maintenance action already ran so it only happens once.
 MAINTENANCE_META_KEY = "kodi_maintenance_applied"
 
+MAINTENANCE_MAX_ATTEMPTS = 3
+KODI_IDLE_TIMEOUT = 900.0
+KODI_IDLE_POLL = 10.0
+
+
+def wait_until_idle(
+    snapshot: Callable[[], tuple[int, ...]],
+    *,
+    timeout: float = KODI_IDLE_TIMEOUT,
+    poll_interval: float = KODI_IDLE_POLL,
+    stable_polls: int = 3,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Block until Kodi's library counters stop moving.
+
+    ``VideoLibrary.Clean``/``Scan`` only queue a built-in, so the RPC returning
+    is no proof that anything happened -- and Kodi drops a clean request outright
+    while a scan is running ("CleanLibrary is not possible while scanning or
+    cleaning").  Polling a cheap total until it has been unchanged for
+    ``stable_polls`` reads tells us the queue is empty again.  ``False`` means the
+    timeout expired and Kodi is still busy.
+    """
+    deadline = clock() + timeout
+    previous = snapshot()
+    stable = 0
+    while clock() < deadline:
+        sleep(poll_interval)
+        current = snapshot()
+        if current == previous:
+            stable += 1
+            if stable >= stable_polls:
+                return True
+        else:
+            previous = current
+            stable = 0
+    return False
+
 
 @dataclass
 class CycleStats:
@@ -93,6 +132,9 @@ class SyncService:
         kodi: KodiClient | None = None,
         jellyfin: JellyfinClient | None = None,
         store: StateStore | None = None,
+        idle_timeout: float = KODI_IDLE_TIMEOUT,
+        idle_poll: float = KODI_IDLE_POLL,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.config = config
         self.kodi = kodi or KodiClient(
@@ -111,6 +153,10 @@ class SyncService:
         self._library_mapping_logged = False
         self.libraries: tuple[LibraryMapping, ...] = config.libraries
         self._libraries_resolved = bool(config.libraries)
+        self._maintenance_attempts: dict[str, int] = {}
+        self._idle_timeout = idle_timeout
+        self._idle_poll = idle_poll
+        self._sleep = sleep
         self.music: MusicSyncer | None = (
             MusicSyncer(config, self.kodi, self.jellyfin) if config.sync_music else None
         )
@@ -237,38 +283,103 @@ class SyncService:
         if self.config.dry_run:
             LOGGER.info("dry_run: would ask Kodi to run library maintenance %r", action)
             return
-        self.store.set_meta(MAINTENANCE_META_KEY, action)
         try:
             self._run_kodi_maintenance(action)
         except (KodiError, KodiUnavailable) as exc:
-            LOGGER.warning(
-                "Kodi library maintenance %r failed: %s (set kodi_maintenance to "
-                "none and back to retry)",
-                action,
-                exc,
-            )
+            self._maintenance_failed(action, exc)
+            return
+        self.store.set_meta(MAINTENANCE_META_KEY, action)
 
     def _run_kodi_maintenance(self, action: str) -> None:
+        before = self.kodi.library_totals()
         if action in (MAINTENANCE_CLEAN, MAINTENANCE_CLEAN_AND_SCAN):
             LOGGER.info(
-                "Kodi video library clean started - dropping entries whose files "
+                "Kodi video library clean queued - dropping entries whose files "
                 "were renamed or removed"
             )
-            LOGGER.info(
-                "Kodi video library clean finished: %s",
-                self.kodi.clean_video_library(),
-            )
+            LOGGER.info("Kodi accepted the clean: %s", self.kodi.clean_video_library())
         if action in (MAINTENANCE_SCAN, MAINTENANCE_CLEAN_AND_SCAN):
             LOGGER.info(
-                "Kodi video library scan started - looking for new or renamed files"
+                "Kodi video library scan queued - looking for new or renamed files"
             )
-            LOGGER.info(
-                "Kodi video library scan finished: %s",
-                self.kodi.scan_video_library(),
+            LOGGER.info("Kodi accepted the scan: %s", self.kodi.scan_video_library())
+        after, changed = self._wait_for_kodi_library(before, action)
+        if not changed:
+            LOGGER.warning(
+                "Kodi's video library counts did not move during %r (movies=%d "
+                "episodes=%d) - Kodi ignores a clean request while it is already "
+                "scanning, so check Kodi's log for 'CleanLibrary is not possible "
+                "while scanning or cleaning'",
+                action,
+                after[0],
+                after[1],
             )
+
+    def _wait_for_kodi_library(
+        self, before: tuple[int, int], action: str
+    ) -> tuple[tuple[int, int], bool]:
+        """Wait for Kodi to work through the queued job.
+
+        Returns the last totals seen and whether they ever moved away from
+        ``before`` -- a clean and a scan can cancel each other out, so comparing
+        only the end state would miss a job that did run.
+        """
+        observed: list[tuple[int, int]] = []
+
+        def snapshot() -> tuple[int, int]:
+            value = self.kodi.library_totals()
+            observed.append(value)
+            return value
+
+        settled = wait_until_idle(
+            snapshot,
+            timeout=self._idle_timeout,
+            poll_interval=self._idle_poll,
+            sleep=self._sleep,
+        )
+        after = observed[-1] if observed else before
+        if not settled:
+            raise KodiError(
+                "Kodi was still cleaning or scanning after "
+                f"{int(self._idle_timeout)}s "
+                f"(movies={before[0]}->{after[0]} episodes={before[1]}->{after[1]})"
+            )
+        LOGGER.info(
+            "Kodi library maintenance %r settled: movies=%d->%d episodes=%d->%d",
+            action,
+            before[0],
+            after[0],
+            before[1],
+            after[1],
+        )
+        return after, any(value != before for value in observed)
+
+    def _maintenance_failed(self, action: str, exc: Exception) -> None:
+        """Log a failure and retry on the next cycle, up to a sensible limit."""
+        attempts = self._maintenance_attempts.get(action, 0) + 1
+        self._maintenance_attempts[action] = attempts
+        if attempts >= MAINTENANCE_MAX_ATTEMPTS:
+            self.store.set_meta(MAINTENANCE_META_KEY, action)
+            LOGGER.warning(
+                "Kodi library maintenance %r failed %d times (%s) - giving up until "
+                "kodi_maintenance is set to none and back",
+                action,
+                attempts,
+                exc,
+            )
+            return
+        LOGGER.warning(
+            "Kodi library maintenance %r failed (%s) - retrying on the next cycle "
+            "(%d/%d)",
+            action,
+            exc,
+            attempts,
+            MAINTENANCE_MAX_ATTEMPTS,
+        )
 
     def _maybe_mirror_kodi_library(
         self,
+        kodi_items: Sequence[MediaItem],
         jellyfin_items: Sequence[MediaItem],
         pairs: Sequence[MatchPair],
     ) -> None:
@@ -286,50 +397,66 @@ class SyncService:
         if self.config.dry_run:
             LOGGER.info("dry_run: would mirror the Jellyfin library into Kodi")
             return
-        self.store.set_meta(MAINTENANCE_META_KEY, action)
         try:
-            self._mirror_kodi_library(jellyfin_items, pairs)
+            self._mirror_kodi_library(kodi_items, jellyfin_items, pairs)
         except (KodiError, KodiUnavailable) as exc:
-            LOGGER.warning(
-                "Kodi library mirror failed: %s (set kodi_maintenance to none and "
-                "back to mirror to retry)",
-                exc,
-            )
+            self._maintenance_failed(action, exc)
+            return
+        self.store.set_meta(MAINTENANCE_META_KEY, action)
 
     def _mirror_kodi_library(
         self,
+        kodi_items: Sequence[MediaItem],
         jellyfin_items: Sequence[MediaItem],
         pairs: Sequence[MatchPair],
     ) -> None:
-        paired = {pair.jellyfin.item_id for pair in pairs}
-        missing = [item for item in jellyfin_items if item.item_id not in paired]
+        counts: dict[str, int] = {}
+        for pair in pairs:
+            counts[pair.jellyfin.item_id] = counts.get(pair.jellyfin.item_id, 0) + 1
+        paired_kodi = {pair.kodi.item_id for pair in pairs}
+        stale = [item for item in kodi_items if item.item_id not in paired_kodi]
+        stale += [pair.kodi for pair in pairs if counts[pair.jellyfin.item_id] > 1]
+        missing = [item for item in jellyfin_items if item.item_id not in counts]
+
         sources: list[str] = []
         for mapping in self.libraries:
             if mapping.kodi_source in sources:
                 continue
             if any(relative_to(item.path, mapping.jellyfin_path) for item in missing):
                 sources.append(mapping.kodi_source)
-        if not sources:
+
+        if not sources and not stale:
             LOGGER.info(
-                "Kodi library mirror: nothing to do, Kodi knows every Jellyfin item "
-                "(%d Jellyfin items without a Kodi counterpart)",
+                "Kodi library mirror: nothing to do, Kodi matches Jellyfin "
+                "(%d Jellyfin items without a Kodi entry, no stale Kodi copies)",
                 len(missing),
             )
             return
+
         LOGGER.info(
-            "Kodi library mirror: %d Jellyfin items have no Kodi entry - cleaning "
-            "and rescanning %d Kodi source(s)",
+            "Kodi library mirror: %d Jellyfin items have no Kodi entry and %d Kodi "
+            "entries are stale or duplicated - cleaning and rescanning %d Kodi "
+            "source(s)",
             len(missing),
+            len(stale),
             len(sources),
         )
-        LOGGER.info(
-            "Kodi video library clean finished: %s", self.kodi.clean_video_library()
-        )
+        first = self.kodi.library_totals()
+        LOGGER.info("Kodi accepted the clean: %s", self.kodi.clean_video_library())
+        after, changed = self._wait_for_kodi_library(first, MAINTENANCE_CLEAN)
         for source in sources:
             LOGGER.info("Kodi library mirror: scanning %s", source)
+            before = self.kodi.library_totals()
             LOGGER.info(
-                "Kodi video library scan finished: %s",
-                self.kodi.scan_video_library(source),
+                "Kodi accepted the scan: %s", self.kodi.scan_video_library(source)
+            )
+            after, scan_changed = self._wait_for_kodi_library(before, MAINTENANCE_SCAN)
+            changed = changed or scan_changed
+        if not changed:
+            raise KodiError(
+                "Kodi's video library counts did not move at all during the clean "
+                f"and rescan (movies={after[0]} episodes={after[1]}) - Kodi ignores "
+                "work while it is busy"
             )
 
     def run_cycle(self) -> CycleStats:
@@ -415,7 +542,7 @@ class SyncService:
                 user_id=user_id,
             )
 
-        self._maybe_mirror_kodi_library(jellyfin_items, pairs)
+        self._maybe_mirror_kodi_library(kodi_items, jellyfin_items, pairs)
 
         self._sync_music(stats, user_id, active_kodi_raw, active_jellyfin_ids)
 
