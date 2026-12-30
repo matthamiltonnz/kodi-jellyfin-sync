@@ -291,29 +291,35 @@ class SyncService:
         self.store.set_meta(MAINTENANCE_META_KEY, action)
 
     def _run_kodi_maintenance(self, action: str) -> None:
-        before = self.kodi.library_totals()
         if action in (MAINTENANCE_CLEAN, MAINTENANCE_CLEAN_AND_SCAN):
             LOGGER.info(
                 "Kodi video library clean queued - dropping entries whose files "
                 "were renamed or removed"
             )
+            before = self.kodi.library_totals()
             LOGGER.info("Kodi accepted the clean: %s", self.kodi.clean_video_library())
+            after, changed = self._wait_for_kodi_library(before, MAINTENANCE_CLEAN)
+            if not changed:
+                raise KodiError(
+                    "Kodi's video library counts did not move during a clean "
+                    f"(movies={after[0]} episodes={after[1]}) - Kodi drops a clean "
+                    "request while it is already scanning ('CleanLibrary is not "
+                    "possible while scanning or cleaning')"
+                )
         if action in (MAINTENANCE_SCAN, MAINTENANCE_CLEAN_AND_SCAN):
             LOGGER.info(
                 "Kodi video library scan queued - looking for new or renamed files"
             )
+            before = self.kodi.library_totals()
             LOGGER.info("Kodi accepted the scan: %s", self.kodi.scan_video_library())
-        after, changed = self._wait_for_kodi_library(before, action)
-        if not changed:
-            LOGGER.warning(
-                "Kodi's video library counts did not move during %r (movies=%d "
-                "episodes=%d) - Kodi ignores a clean request while it is already "
-                "scanning, so check Kodi's log for 'CleanLibrary is not possible "
-                "while scanning or cleaning'",
-                action,
-                after[0],
-                after[1],
-            )
+            after, changed = self._wait_for_kodi_library(before, MAINTENANCE_SCAN)
+            if not changed:
+                LOGGER.info(
+                    "Kodi's video library counts did not move during the scan "
+                    "(movies=%d episodes=%d) - there was nothing new to add",
+                    after[0],
+                    after[1],
+                )
 
     def _wait_for_kodi_library(
         self, before: tuple[int, int], action: str
@@ -844,6 +850,10 @@ def active_kodi_identifiers(
 
     for raw in raw_active_items:
         item_type = str(raw.get("type") or "").lower()
+        if item_type not in ("movie", "episode"):
+            # Songs, albums and anything else Kodi is playing are handled by
+            # the music sync, not by the video guard.
+            continue
         provider_ids = normalize_provider_ids(raw.get("uniqueid"))
         library_id = raw.get("id")
 

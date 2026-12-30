@@ -57,7 +57,10 @@ def normalize_provider_ids(raw: Mapping[str, object] | None) -> dict[str, str]:
     canonical lowercase provider names.
     """
     normalized: dict[str, str] = {}
-    for key, value in (raw or {}).items():
+    if not isinstance(raw, Mapping):
+        # Kodi reports ``uniqueid`` as a plain number for audio items.
+        return normalized
+    for key, value in raw.items():
         alias = _PROVIDER_ALIASES.get(str(key).strip().lower().replace(" ", ""))
         if alias is None:
             continue
@@ -545,9 +548,11 @@ def _match_duplicate_copies(kodi_leftovers, ordered_index, pairs, mappings, logg
         if logger is not None:
             log = logger.info if identity_key else logger.debug
             log(
-                "Kodi %s %s is another copy of %s - sharing the Jellyfin item",
+                "Kodi %s %s is another copy of %s - sharing the Jellyfin item"
+                " (%s)",
                 kodi_item.media_type,
                 kodi_item.display,
                 owner.kodi.display,
+                kodi_item.path,
             )
     return extra

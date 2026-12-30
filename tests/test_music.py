@@ -24,8 +24,18 @@ from src.music import (
     track_from_kodi_raw,
     track_keys,
 )
+from src.main import SyncService, active_kodi_identifiers
+from src.matcher import normalize_provider_ids
 from src.models import JELLYFIN, KODI
+from src.state_store import StateStore
 from src.timeutil import format_kodi_datetime
+from tests.test_sync_service import (
+    FakeJellyfin,
+    FakeKodi,
+    jellyfin_movie as service_jellyfin_movie,
+    kodi_movie as service_kodi_movie,
+    make_config as make_service_config,
+)
 
 TZ = timezone.utc
 
@@ -519,4 +529,41 @@ class SyncMusicConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = load_config(self.write_config(tmp, ""), env={})
         self.assertFalse(config.sync_music)
+
+
+
+class PlayingSongTests(unittest.TestCase):
+    """Kodi reports a song's ``uniqueid`` as a plain number - never crash on it."""
+
+    def test_normalize_provider_ids_ignores_a_number(self) -> None:
+        self.assertEqual(normalize_provider_ids(7), {})
+
+    def test_active_kodi_identifiers_skips_songs(self) -> None:
+        keys, ids = active_kodi_identifiers(
+            [{"type": "song", "id": 3, "uniqueid": 7, "title": "Roygbiv"}], {}
+        )
+        self.assertEqual((keys, ids), (set(), set()))
+
+    def test_a_cycle_while_music_plays_still_syncs_video(self) -> None:
+        kodi = FakeKodi(
+            movies=[service_kodi_movie(playcount=1, lastplayed="2026-12-29 17:00:00")],
+            active=[{"type": "song", "id": 3, "uniqueid": 7, "title": "Roygbiv"}],
+        )
+        jellyfin = FakeJellyfin(
+            movies=[service_jellyfin_movie(path="/mnt/movies/The Matrix.mkv")]
+        )
+        store = StateStore(":memory:")
+        self.addCleanup(store.close)
+        service = SyncService(
+            make_service_config(state_db_path=":memory:"),
+            kodi=kodi,
+            jellyfin=jellyfin,
+            store=store,
+        )
+        self.addCleanup(service.close)
+
+        stats = service.run_cycle()
+
+        self.assertEqual(stats.matched, 1)
+        self.assertEqual(stats.skipped_active, 0)
 

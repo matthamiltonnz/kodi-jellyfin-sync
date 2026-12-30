@@ -1,5 +1,5 @@
 name: Kodi Jellyfin Sync
-version: "1.4.2"
+version: "1.4.3"
 slug: kodi_jellyfin_sync
 description: Two-way sync of watched state and resume position between Kodi (OSMC) and Jellyfin
 url: https://github.com/matthamiltonnz/kodi-jellyfin-sync

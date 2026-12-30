@@ -320,11 +320,16 @@ normalised (trimmed, `tt…` lower-cased, numeric IDs stripped of leading zeros)
   logs `settled: movies=.. episodes=..` with the before/after numbers. Kodi
   silently drops a clean while it is already scanning (`CleanLibrary is not
   possible while scanning or cleaning` in Kodi's log, "Can't clean up library
-  while running background tasks" in the GUI), so when nothing moved at all the
-  service logs a warning and **retries on the next cycle** -- up to three
-  attempts, after which it gives up and records the action as applied. A Kodi
-  that is still working through a long scan is waited for (up to 15 minutes per
-  step) instead of being hammered.
+  while running background tasks" in the GUI), so a clean whose totals did not
+  move is treated as dropped and **retried on the next cycle** -- up to three
+  attempts, after which it gives up and records the action as applied. A scan
+  that added nothing is only logged. A Kodi that is still working through a long
+  scan is waited for (up to 15 minutes per step) instead of being hammered.
+
+  If a clean really has nothing to remove the counts stay put as well: the
+  `another copy of ... (path)` lines in the cycle log name the file each
+  duplicate entry points at, which shows whether Kodi is holding a file that is
+  gone (cleanable) or a second real file.
 * **Jellyfin drives the Kodi library** (`kodi_maintenance: mirror`, or
   `--kodi-mirror`): a mapped Kodi source whose library is missing Jellyfin items
   -- or a Kodi library holding stale or duplicated entries, which is what
